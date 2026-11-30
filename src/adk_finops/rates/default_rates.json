@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "version": "2026.09",
-  "last_updated_utc": "2026-11-23T16:58:11.922523+00:00",
+  "last_updated_utc": "2026-11-30T17:56:23.302534+00:00",
   "source_urls": [
     "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -4000,9 +4000,9 @@
     },
     "cloudflare/clef-flash": {
       "provider": "cloudflare",
-      "input_per_1m": 0.09,
+      "input_per_1m": 0.038,
       "output_per_1m": 0.0,
-      "cached_input_per_1m": 0.0225
+      "cached_input_per_1m": 0.0095
     },
     "cloudflare/@cf/cloudflare/clef": {
       "provider": "cloudflare",
@@ -4012,9 +4012,9 @@
     },
     "cloudflare/@cf/cloudflare/clef-flash": {
       "provider": "cloudflare",
-      "input_per_1m": 0.09,
+      "input_per_1m": 0.038,
       "output_per_1m": 0.0,
-      "cached_input_per_1m": 0.0225
+      "cached_input_per_1m": 0.0095
     },
     "cloudflare/@cf/meta/llama-2-7b-chat-fp16": {
       "provider": "cloudflare",
@@ -25233,7 +25233,7 @@
       "provider": "azure_ai",
       "input_per_1m": 0.7,
       "output_per_1m": 2.1,
-      "cached_input_per_1m": 0.175
+      "cached_input_per_1m": 0.07
     },
     "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-cyber": {
       "provider": "bedrock_mantle",
@@ -26527,9 +26527,9 @@
     },
     "together_ai/Qwen/Qwen4-Max": {
       "provider": "together_ai",
-      "input_per_1m": 1.05,
-      "output_per_1m": 3.15,
-      "cached_input_per_1m": 0.0525
+      "input_per_1m": 1.5,
+      "output_per_1m": 4.5,
+      "cached_input_per_1m": 0.075
     },
     "azure/us-gov/gpt-4-turbo": {
       "provider": "azure",
@@ -30988,6 +30988,252 @@
       "input_per_1m": 2.5,
       "output_per_1m": 12.5,
       "cached_input_per_1m": 0.25
+    },
+    "azure_ai/gpt-6.2-astra": {
+      "provider": "azure_ai",
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cached_input_per_1m": 0.4
+    },
+    "azure_ai/gpt-6.2-sol": {
+      "provider": "azure_ai",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1
+    },
+    "azure_ai/gpt-image-2.5-flare": {
+      "provider": "azure_ai",
+      "input_per_1m": 5.0,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 1.25
+    },
+    "azure_ai/gpt-image-2.5-sunburst": {
+      "provider": "azure_ai",
+      "input_per_1m": 5.0,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 1.25
+    },
+    "minimax/MiniMax-H3-Image": {
+      "provider": "minimax",
+      "input_per_1m": 2.3,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.575
+    },
+    "minimax/MiniMax-H3-Image-Highspeed": {
+      "provider": "minimax",
+      "input_per_1m": 2.3,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.575
+    },
+    "aiand/deepseek-ai/deepseek-v4-pro-0813": {
+      "provider": "aiand",
+      "input_per_1m": 1.0,
+      "output_per_1m": 2.5,
+      "cached_input_per_1m": 0.25
+    },
+    "aiand/moonshotai/kimi-k3.1-pro": {
+      "provider": "aiand",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.2
+    },
+    "perplexity/google/gemini-4-neon": {
+      "provider": "perplexity",
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "cached_input_per_1m": 0.15
+    },
+    "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast": {
+      "provider": "nebius",
+      "input_per_1m": 0.6,
+      "output_per_1m": 2.4,
+      "cached_input_per_1m": 0.012
+    },
+    "azure_ai/apac/Microsoft-Decision-1.1": {
+      "provider": "azure_ai",
+      "input_per_1m": 0.05,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.0125
+    },
+    "azure_ai/eu/Microsoft-Decision-1.1": {
+      "provider": "azure_ai",
+      "input_per_1m": 0.05,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.0125
+    },
+    "azure_ai/us/Microsoft-Decision-1.1": {
+      "provider": "azure_ai",
+      "input_per_1m": 0.046,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.0115
+    },
+    "azure_ai/MAI-Code-2-Flash": {
+      "provider": "azure_ai",
+      "input_per_1m": 0.05,
+      "output_per_1m": 0.25,
+      "cached_input_per_1m": 0.005
+    },
+    "azure_ai/MAI-Image-2.7": {
+      "provider": "azure_ai",
+      "input_per_1m": 5.0,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 1.25
+    },
+    "azure_ai/MAI-Image-2.7-Flash": {
+      "provider": "azure_ai",
+      "input_per_1m": 1.75,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.4375
+    },
+    "vertex_ai/gemini-4-neon-cyber-permissive": {
+      "provider": "google",
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "cached_input_per_1m": 0.15
+    },
+    "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast": {
+      "provider": "together_ai",
+      "input_per_1m": 0.6,
+      "output_per_1m": 2.4,
+      "cached_input_per_1m": 0.012
+    },
+    "gpt-6.2-astra-healthcare": {
+      "provider": "openai",
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cached_input_per_1m": 0.4
+    },
+    "gpt-6.2-sol-healthcare": {
+      "provider": "openai",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1
+    },
+    "gpt-6-astra-healthcare": {
+      "provider": "openai",
+      "input_per_1m": 10.0,
+      "output_per_1m": 50.0,
+      "cached_input_per_1m": 1.0
+    },
+    "gpt-6.1-sol-healthcare": {
+      "provider": "openai",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1
+    },
+    "fireworks_ai/accounts/fireworks/models/qwen4-max": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 1.5,
+      "output_per_1m": 4.5,
+      "cached_input_per_1m": 0.075
+    },
+    "fireworks_ai/accounts/fireworks/models/hy4-flash": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.07,
+      "output_per_1m": 0.281,
+      "cached_input_per_1m": 0.003
+    },
+    "huawei_maas/glm-5.3": {
+      "provider": "huawei_maas",
+      "input_per_1m": 1.4,
+      "output_per_1m": 4.4,
+      "cached_input_per_1m": 0.26
+    },
+    "huawei_maas/glm-5.2": {
+      "provider": "huawei_maas",
+      "input_per_1m": 1.4,
+      "output_per_1m": 4.4,
+      "cached_input_per_1m": 0.26
+    },
+    "huawei_maas/deepseek-v4.1-flash-1017": {
+      "provider": "huawei_maas",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.006
+    },
+    "huawei_maas/deepseek-v4.1-flash": {
+      "provider": "huawei_maas",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.03
+    },
+    "us-gov.openai.gpt-5.6-cyber": {
+      "provider": "bedrock_converse",
+      "input_per_1m": 16.875,
+      "output_per_1m": 101.25,
+      "cached_input_per_1m": 1.6875
+    },
+    "xai/grok-4.7-latest": {
+      "provider": "xai",
+      "input_per_1m": 2.0,
+      "output_per_1m": 6.0,
+      "cached_input_per_1m": 0.5,
+      "input_per_1m_gt_200k": 4.0,
+      "output_per_1m_gt_200k": 12.0,
+      "cached_input_per_1m_gt_200k": 1.0
+    },
+    "xai/grok-4.6-latest": {
+      "provider": "xai",
+      "input_per_1m": 2.0,
+      "output_per_1m": 6.0,
+      "cached_input_per_1m": 0.5,
+      "input_per_1m_gt_200k": 4.0,
+      "output_per_1m_gt_200k": 12.0,
+      "cached_input_per_1m_gt_200k": 1.0
+    },
+    "fireworks_ai/accounts/fireworks/models/inkling-2-small": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.0,
+      "cached_input_per_1m": 0.03
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flex": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.7,
+      "output_per_1m": 2.2,
+      "cached_input_per_1m": 0.13
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-flex": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.075,
+      "output_per_1m": 0.25,
+      "cached_input_per_1m": 0.015
+    },
+    "fireworks_ai/accounts/fireworks/models/glm-5p3-spot": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.7,
+      "output_per_1m": 2.2,
+      "cached_input_per_1m": 0.13
+    },
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3p1-pro-ultrafast": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 5.0,
+      "output_per_1m": 25.0,
+      "cached_input_per_1m": 0.5
+    },
+    "databricks/databricks-gemini-nano-banana-2-1": {
+      "provider": "databricks",
+      "input_per_1m": 1.87502,
+      "output_per_1m": 9.37503,
+      "cached_input_per_1m": 0.18753
+    },
+    "databricks/system.ai.gemini-4-neon": {
+      "provider": "databricks",
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "cached_input_per_1m": 0.15
+    },
+    "databricks/databricks-kimi-k3-1-pro-fast": {
+      "provider": "databricks",
+      "input_per_1m": 1.99997,
+      "output_per_1m": 9.99999,
+      "cached_input_per_1m": 0.19999
+    },
+    "fireworks_ai/accounts/fireworks/models/inkling-2-mini": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.015
     }
   },
   "tools": {
