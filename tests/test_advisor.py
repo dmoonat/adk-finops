@@ -155,3 +155,119 @@ def test_plugin_enable_optimization_advisor_flag() -> None:
     assert summary_on is not None
     assert len(summary_on["optimization_insights"]) == 1
     assert summary_on["optimization_insights"][0]["category"] == "model_right_sizing"
+
+
+def test_advisor_context_caching_enforces_per_call_min_cacheable_tokens() -> None:
+    """Verifies Context Caching insight requires per-call uncached tokens >= min_cacheable_tokens."""
+    from adk_finops.advisor import generate_optimization_insights
+    from adk_finops.rate_card import RateCardRegistry
+
+    reg = RateCardRegistry()
+
+    # 1. Small per-call prompts accumulating >= 2,000 tokens across turns (400 x 5 = 2,000)
+    # on gemini-2.5-flash (floor = 1,024): must NOT trigger Context Caching.
+    small_turns_session = {
+        "total_llm_cost_usd": 0.01,
+        "breakdown_by_agent": {
+            "chatty_agent": {
+                "calls": 5,
+                "prompt_tokens": 2000,
+                "cached_tokens": 0,
+                "completion_tokens": 500,
+                "thoughts_tokens": 0,
+                "tool_calls": 1,
+                "llm_cost_usd": 0.01,
+                "model_name": "gemini-2.5-flash",
+            }
+        },
+    }
+    res_small = generate_optimization_insights(small_turns_session, registry=reg)
+    assert all(i["category"] != "context_caching" for i in res_small["insights"])
+
+    # 2. 1,500 tokens/turn x 4 turns (6,000 cumulative) on gemini-2.5-pro (floor = 2,048):
+    # must NOT trigger Context Caching.
+    pro_below_floor_session = {
+        "total_llm_cost_usd": 0.05,
+        "breakdown_by_agent": {
+            "pro_agent": {
+                "calls": 4,
+                "prompt_tokens": 6000,
+                "cached_tokens": 0,
+                "completion_tokens": 1200,
+                "thoughts_tokens": 0,
+                "tool_calls": 1,
+                "llm_cost_usd": 0.05,
+                "model_name": "gemini-2.5-pro",
+            }
+        },
+    }
+    res_pro_low = generate_optimization_insights(pro_below_floor_session, registry=reg)
+    assert all(i["category"] != "context_caching" for i in res_pro_low["insights"])
+
+    # 3. Custom ModelRate.min_cacheable_tokens = 4096 is respected:
+    # 3,000/call x 4 turns -> no insight; 4,500/call x 2 turns -> triggers insight.
+    reg.register_model(
+        "custom-strict-cache-model",
+        {
+            "provider": "google",
+            "input_per_1m": 1.00,
+            "output_per_1m": 4.00,
+            "cached_input_per_1m": 0.10,
+            "min_cacheable_tokens": 4096,
+        },
+    )
+    custom_below = {
+        "total_llm_cost_usd": 0.02,
+        "breakdown_by_agent": {
+            "strict_agent": {
+                "calls": 4,
+                "prompt_tokens": 12000,
+                "cached_tokens": 0,
+                "completion_tokens": 400,
+                "thoughts_tokens": 0,
+                "tool_calls": 1,
+                "llm_cost_usd": 0.02,
+                "model_name": "custom-strict-cache-model",
+            }
+        },
+    }
+    res_custom_below = generate_optimization_insights(custom_below, registry=reg)
+    assert all(i["category"] != "context_caching" for i in res_custom_below["insights"])
+
+    custom_above = {
+        "total_llm_cost_usd": 0.02,
+        "breakdown_by_agent": {
+            "strict_agent": {
+                "calls": 2,
+                "prompt_tokens": 9000,
+                "cached_tokens": 0,
+                "completion_tokens": 400,
+                "thoughts_tokens": 0,
+                "tool_calls": 1,
+                "llm_cost_usd": 0.02,
+                "model_name": "custom-strict-cache-model",
+            }
+        },
+    }
+    res_custom_above = generate_optimization_insights(custom_above, registry=reg)
+    assert any(i["category"] == "context_caching" for i in res_custom_above["insights"])
+
+    # 4. Agent already caching most of its prefix (3,000 prompt/turn, 2,800 cached on turns 2-4):
+    # uncached_prompt = 3,600 >= 2,000, avg_uncached_per_call = 900 < 1,024 -> must NOT trigger.
+    already_cached_session = {
+        "total_llm_cost_usd": 0.01,
+        "breakdown_by_agent": {
+            "cached_agent": {
+                "calls": 4,
+                "prompt_tokens": 12000,
+                "cached_tokens": 8400,
+                "completion_tokens": 400,
+                "thoughts_tokens": 0,
+                "tool_calls": 1,
+                "llm_cost_usd": 0.01,
+                "model_name": "gemini-2.5-flash",
+            }
+        },
+    }
+    res_cached = generate_optimization_insights(already_cached_session, registry=reg)
+    assert all(i["category"] != "context_caching" for i in res_cached["insights"])

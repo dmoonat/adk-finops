@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any
 
 from .rate_card import RateCardRegistry
+from .token_profiles import get_min_cacheable_tokens
 
 ADVISOR_DISCLAIMER: str = (
     "Note: Optimization insights are generated using deterministic heuristics and should be treated "
@@ -144,7 +145,19 @@ def generate_optimization_insights(
         eff_cached_rate = rate.cached_input_per_1m_gt_200k if use_gt_200k and rate.cached_input_per_1m_gt_200k is not None else rate.cached_input_per_1m
         eff_output_rate = rate.output_per_1m_gt_200k if use_gt_200k and rate.output_per_1m_gt_200k is not None else rate.output_per_1m
 
-        if calls >= min_caching_turns and uncached_prompt >= min_caching_uncached_tokens:
+        min_per_call = get_min_cacheable_tokens(
+            model_name=model_name,
+            provider=rate.provider,
+            rate=rate,
+        )
+        avg_uncached_per_call = int(uncached_prompt / calls) if calls > 0 else uncached_prompt
+
+        if (
+            min_per_call is not None
+            and calls >= min_caching_turns
+            and avg_uncached_per_call >= min_per_call
+            and uncached_prompt >= min_caching_uncached_tokens
+        ):
             input_rate = eff_input_rate
             cached_rate = eff_cached_rate
             if input_rate > cached_rate:
