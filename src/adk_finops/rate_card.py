@@ -23,15 +23,19 @@ Allows organizations and users to customize pricing without modifying code:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import math
 import os
+import re
 import ssl
 import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +57,40 @@ _BLOCKED_METADATA_HOSTS = frozenset({
     "metadata.google.internal",
     "metadata",
     "100.100.100.200",
+    "fd00:ec2::254",
+})
+
+_DISTINCT_MODEL_QUALIFIERS = (
+    "lite",
+    "mini",
+    "nano",
+    "tts",
+    "transcribe",
+    "audio",
+    "embed",
+    "embedding",
+    "vision",
+    "moderation",
+    "realtime",
+    "live",
+    "image",
+    "video",
+)
+_VERTEX_LOCATION_RE = re.compile(r"/locations/([a-z0-9_-]+)/", re.IGNORECASE)
+_GOOGLE_GROUNDING_TOOLS = frozenset({
+    "vertex_grounding_google_search",
+    "google_search",
+    "googlesearchtool",
+    "vertex_grounding_maps",
+    "google_maps",
+    "google_maps_grounding",
+    "vertex_grounding_private",
+    "vertex_search",
+    "vertex_ai_search",
+    "groundingtool",
+    "web_grounding_enterprise",
+    "enterprise_web_search",
+    "enterprisewebsearchtool",
 })
 
 
@@ -66,10 +104,22 @@ def _create_ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
+def _is_blocked_metadata_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Checks whether an IPv4/IPv6 address resolves to link-local or cloud metadata space."""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_blocked_metadata_ip(ip_obj.ipv4_mapped)
+        if ip_obj.is_link_local or str(ip_obj).lower() == "fd00:ec2::254":
+            return True
+        return False
+    # IPv4 link-local 169.254.0.0/16 or Alibaba Cloud metadata 100.100.100.200
+    if ip_obj.is_link_local or str(ip_obj) == "100.100.100.200":
+        return True
+    return False
+
+
 def _validate_http_url(url: str, *, allow_http: bool = True) -> str:
     """Validates that a URL uses an allowed HTTP(S) scheme and is not a file:// or cloud metadata SSRF target."""
-    import urllib.parse
-
     cleaned = (url or "").strip()
     parsed = urllib.parse.urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
@@ -78,12 +128,55 @@ def _validate_http_url(url: str, *, allow_http: bool = True) -> str:
         raise ValueError(
             f"Unsupported or unsafe URL scheme '{scheme}' in '{cleaned}'. Only {allowed_schemes} are permitted."
         )
-    host = (parsed.hostname or "").lower()
+    raw_host = (parsed.hostname or "").strip()
+    host = raw_host.rstrip(".").lower()
     if not host:
         raise ValueError(f"URL '{cleaned}' is missing a valid hostname.")
     if host in _BLOCKED_METADATA_HOSTS or host.startswith("169.254."):
-        raise ValueError(f"Access to cloud metadata host '{host}' is blocked for security.")
+        raise ValueError(f"Access to cloud metadata host '{raw_host}' is blocked for security.")
+
+    # Check standard IPv4/IPv6 literals, integer IPv4 literals, and hex/octal IPv4 encodings
+    ip_candidate: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        ip_candidate = ipaddress.ip_address(host)
+    except ValueError:
+        if host.isdigit():
+            val = int(host, 10)
+            if 0 <= val <= 0xFFFFFFFF:
+                ip_candidate = ipaddress.IPv4Address(val)
+        elif host.startswith("0x"):
+            try:
+                val = int(host, 16)
+                if 0 <= val <= 0xFFFFFFFF:
+                    ip_candidate = ipaddress.IPv4Address(val)
+            except ValueError:
+                pass
+    if ip_candidate is not None and _is_blocked_metadata_ip(ip_candidate):
+        raise ValueError(f"Access to cloud metadata IP '{raw_host}' is blocked for security.")
+
     return cleaned
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates every HTTP redirect Location target against SSRF rules before following."""
+
+    def __init__(self, *, allow_http: bool = True) -> None:
+        super().__init__()
+        self._allow_http = allow_http
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_http_url(resolved, allow_http=self._allow_http)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _open_safe_url(req: urllib.request.Request, *, timeout: float = 5.0, allow_http: bool = True) -> Any:
+    """Opens a validated HTTP(S) Request with SSRF-safe redirect validation and TLS context."""
+    safe_url = _validate_http_url(req.full_url, allow_http=allow_http)
+    ctx = _create_ssl_context() if safe_url.lower().startswith("https://") else None
+    https_handler = urllib.request.HTTPSHandler(context=ctx) if ctx is not None else urllib.request.HTTPSHandler()
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allow_http=allow_http), https_handler)
+    return opener.open(req, timeout=timeout)
 
 
 def _read_bounded_response(response: Any, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
@@ -123,6 +216,28 @@ def _resolve_region(explicit_region: str | None = None) -> str:
     return val.strip().lower()
 
 
+def _resolve_effective_date(effective_date: Any = None) -> date:
+    """Resolves effective pricing date from explicit date/datetime/ISO string, env var, or today."""
+    if isinstance(effective_date, datetime):
+        return effective_date.date()
+    if isinstance(effective_date, date):
+        return effective_date
+    if isinstance(effective_date, str) and effective_date.strip():
+        return date.fromisoformat(effective_date.strip()[:10])
+    env_dt = os.environ.get("ADK_FINOPS_EFFECTIVE_DATE", "").strip()
+    return date.fromisoformat(env_dt[:10]) if env_dt else date.today()
+
+
+def _has_distinct_qualifier_suffix(suffix: str, base_key: str) -> bool:
+    """Returns True if `suffix` introduces a distinct model tier/modality qualifier absent from `base_key`."""
+    tokens = [t for t in re.split(r"[-_.:@/]+", suffix.lower()) if t]
+    base_tokens = set(re.split(r"[-_.:@/]+", base_key.lower()))
+    for tok in tokens:
+        if tok in _DISTINCT_MODEL_QUALIFIERS and tok not in base_tokens:
+            return True
+    return False
+
+
 @dataclass
 class ModelRate:
     """Pricing rate card for an individual LLM model."""
@@ -131,6 +246,7 @@ class ModelRate:
     input_per_1m: float = 0.30
     output_per_1m: float = 2.50
     cached_input_per_1m: float = 0.03
+    cache_creation_per_1m: float | None = None
     input_per_1m_gt_200k: float | None = None
     output_per_1m_gt_200k: float | None = None
     cached_input_per_1m_gt_200k: float | None = None
@@ -149,16 +265,7 @@ class ModelRate:
         is_fallback: bool = False,
     ) -> ModelRate:
         """Creates a ModelRate from a raw dictionary, respecting region and transition dates."""
-        from datetime import date
-
-        eff_date: date
-        if isinstance(effective_date, date):
-            eff_date = effective_date
-        elif isinstance(effective_date, str) and effective_date.strip():
-            eff_date = date.fromisoformat(effective_date.strip()[:10])
-        else:
-            env_dt = os.environ.get("ADK_FINOPS_EFFECTIVE_DATE", "").strip()
-            eff_date = date.fromisoformat(env_dt[:10]) if env_dt else date.today()
+        eff_date = _resolve_effective_date(effective_date)
 
         clean_region = _resolve_region(region)
         is_non_global = clean_region not in ("global", "", "default")
@@ -187,13 +294,15 @@ class ModelRate:
                         effective_data["output_per_1m"] = round(float(effective_data["output_per_1m"]) * mult, 6)
                         effective_data["cached_input_per_1m"] = round(float(effective_data["cached_input_per_1m"]) * mult, 6)
 
-        in_gt_200k = effective_data.get("input_per_1m_gt_200k", effective_data.get("input_per_1m_gt_128k"))
-        out_gt_200k = effective_data.get("output_per_1m_gt_200k", effective_data.get("output_per_1m_gt_128k"))
-        cached_gt_200k = effective_data.get("cached_input_per_1m_gt_200k", effective_data.get("cached_input_per_1m_gt_128k"))
+        in_gt_200k = effective_data.get("input_per_1m_gt_200k")
+        out_gt_200k = effective_data.get("output_per_1m_gt_200k")
+        cached_gt_200k = effective_data.get("cached_input_per_1m_gt_200k")
 
-        in_gt_128k = effective_data.get("input_per_1m_gt_128k", in_gt_200k)
-        out_gt_128k = effective_data.get("output_per_1m_gt_128k", out_gt_200k)
-        cached_gt_128k = effective_data.get("cached_input_per_1m_gt_128k", cached_gt_200k)
+        in_gt_128k = effective_data.get("input_per_1m_gt_128k")
+        out_gt_128k = effective_data.get("output_per_1m_gt_128k")
+        cached_gt_128k = effective_data.get("cached_input_per_1m_gt_128k")
+
+        cache_create = effective_data.get("cache_creation_per_1m", effective_data.get("cache_write_per_1m"))
 
         raw_min_cache = effective_data.get("min_cacheable_tokens")
         min_cache_int: int | None = None
@@ -203,17 +312,24 @@ class ModelRate:
             except Exception:
                 min_cache_int = None
 
+        resolved_in = _safe_non_negative_float(
+            effective_data.get("input_per_1m", effective_data.get("input_rate", 0.30)), 0.30
+        )
+        default_cached = 0.03 if is_fallback else resolved_in
+        raw_cached = effective_data.get(
+            "cached_input_per_1m", effective_data.get("cached_input_rate", default_cached)
+        )
+
         return cls(
             provider=effective_data.get("provider", "unknown"),
-            input_per_1m=_safe_non_negative_float(
-                effective_data.get("input_per_1m", effective_data.get("input_rate", 0.30)), 0.30
-            ),
+            input_per_1m=resolved_in,
             output_per_1m=_safe_non_negative_float(
                 effective_data.get("output_per_1m", effective_data.get("output_rate", 2.50)), 2.50
             ),
             cached_input_per_1m=_safe_non_negative_float(
-                effective_data.get("cached_input_per_1m", effective_data.get("cached_input_rate", 0.03)), 0.03
+                raw_cached if raw_cached is not None else default_cached, default_cached
             ),
+            cache_creation_per_1m=_safe_non_negative_float(cache_create) if cache_create is not None else None,
             input_per_1m_gt_200k=_safe_non_negative_float(in_gt_200k) if in_gt_200k is not None else None,
             output_per_1m_gt_200k=_safe_non_negative_float(out_gt_200k) if out_gt_200k is not None else None,
             cached_input_per_1m_gt_200k=_safe_non_negative_float(cached_gt_200k) if cached_gt_200k is not None else None,
@@ -245,6 +361,7 @@ class RateCardRegistry:
         self._lock = threading.RLock()
         self._raw_models: dict[str, dict[str, Any]] = {}
         self._models: dict[str, ModelRate] = {}
+        self._sorted_keys: list[str] = []
         self._tools: dict[str, float] = {}
         self._fallback: ModelRate = ModelRate(is_fallback=True)
         self._warned_fallback_models: set[str] = set()
@@ -252,7 +369,9 @@ class RateCardRegistry:
         self._global_discount: float = 1.0  # multiplier (1.0 = no discount)
         self._explicit_region: str | None = region.strip().lower() if region else None
         self._region: str = _resolve_region(self._explicit_region)
+        self._explicit_effective_date: Any = effective_date
         self._effective_date: Any = effective_date or os.environ.get("ADK_FINOPS_EFFECTIVE_DATE")
+        self._evaluated_date: date = _resolve_effective_date(self._effective_date)
         self._last_sync_status: dict[str, Any] = {"status": "bundled_default"}
 
         if load_defaults:
@@ -293,15 +412,23 @@ class RateCardRegistry:
             except ValueError:
                 pass
 
+    def _refresh_sorted_keys(self) -> None:
+        """Caches model keys sorted by descending length for fast prefix resolution."""
+        self._sorted_keys = sorted(self._models.keys(), key=len, reverse=True)
+
     def _rebuild_models(self) -> None:
         """Re-evaluates raw model dictionaries with the current region and effective_date."""
         with self._lock:
+            eff_dt = self._explicit_effective_date or os.environ.get("ADK_FINOPS_EFFECTIVE_DATE")
+            self._effective_date = eff_dt
+            self._evaluated_date = _resolve_effective_date(eff_dt)
             for name, mdata in self._raw_models.items():
                 self._models[name] = ModelRate.from_dict(
                     mdata,
                     region=self._region,
-                    effective_date=self._effective_date,
+                    effective_date=self._evaluated_date,
                 )
+            self._refresh_sorted_keys()
 
     def set_region(self, region: str | None) -> None:
         """Sets the pricing region ('global' or 'non_global' / specific GCP location like 'us-central1').
@@ -324,12 +451,21 @@ class RateCardRegistry:
     def set_effective_date(self, effective_date: Any) -> None:
         """Sets the effective date (e.g. '2026-09-21' or '2027-01-01') for date-tiered pricing."""
         with self._lock:
+            self._explicit_effective_date = effective_date
             self._effective_date = effective_date
             self._rebuild_models()
 
     @property
     def effective_date(self) -> Any:
         return self._effective_date
+
+    def _ensure_dynamic_env_and_date(self) -> None:
+        """Refreshes cached ModelRate instances if dynamic region env vars or calendar date rolled over."""
+        _ = self.region
+        if self._explicit_effective_date is None:
+            cur_dt = _resolve_effective_date(None)
+            if cur_dt != self._evaluated_date:
+                self._rebuild_models()
 
     def load_defaults(self) -> None:
         """Loads default bundled rate card from default_rates.json."""
@@ -341,6 +477,7 @@ class RateCardRegistry:
     def load_from_dict(self, data: dict[str, Any]) -> None:
         """Loads or updates rate cards from a dictionary."""
         with self._lock:
+            self._evaluated_date = _resolve_effective_date(self._effective_date)
             # Models
             models_data = data.get("models", {})
             for name, mdata in models_data.items():
@@ -349,21 +486,22 @@ class RateCardRegistry:
                 self._models[clean_name] = ModelRate.from_dict(
                     mdata,
                     region=self._region,
-                    effective_date=self._effective_date,
+                    effective_date=self._evaluated_date,
                 )
                 self._warned_fallback_models.discard(clean_name)
+            self._refresh_sorted_keys()
 
             # Tools
             tools_data = data.get("tools", {})
             for name, fee in tools_data.items():
-                self._tools[name.strip().lower()] = float(fee)
+                self._tools[name.strip().lower()] = _safe_non_negative_float(fee, 0.0)
 
             # Fallback
             if "fallback" in data:
                 self._fallback = ModelRate.from_dict(
                     data["fallback"],
                     region=self._region,
-                    effective_date=self._effective_date,
+                    effective_date=self._evaluated_date,
                     is_fallback=True,
                 )
 
@@ -385,8 +523,7 @@ class RateCardRegistry:
             safe_url,
             headers={"User-Agent": f"adk-finops/{__version__}"},
         )
-        ctx = _create_ssl_context() if safe_url.lower().startswith("https://") else None
-        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ctx) as response:
+        with _open_safe_url(req, timeout=timeout_seconds, allow_http=True) as response:
             content = _read_bounded_response(response).decode("utf-8")
             data = json.loads(content)
             self.load_from_dict(data)
@@ -439,9 +576,14 @@ class RateCardRegistry:
                     with open(target_cache, encoding="utf-8") as f:
                         cached_data = json.load(f)
                     meta = cached_data.get("_sync_metadata", {})
+                    cached_source_url = meta.get("source_url")
                     fetched_at = float(meta.get("fetched_at_epoch") or target_cache.stat().st_mtime)
                     age = now - fetched_at
-                    if age < ttl and isinstance(cached_data.get("models"), dict):
+                    if (
+                        age < ttl
+                        and isinstance(cached_data.get("models"), dict)
+                        and (not cached_source_url or cached_source_url == target_url)
+                    ):
                         self.load_from_dict(cached_data)
                         status = {
                             "status": "cached",
@@ -553,15 +695,18 @@ class RateCardRegistry:
                 rate = ModelRate.from_dict(
                     rate,
                     region=self._region,
-                    effective_date=self._effective_date,
+                    effective_date=self._evaluated_date,
                 )
+            else:
+                self._raw_models[clean] = rate.to_dict()
             self._models[clean] = rate
+            self._refresh_sorted_keys()
             self._warned_fallback_models.discard(clean)
 
     def register_tool(self, tool_name: str, cost_per_call_usd: float) -> None:
         """Registers or overrides a fixed fee per tool call."""
         with self._lock:
-            self._tools[tool_name.strip().lower()] = float(cost_per_call_usd)
+            self._tools[tool_name.strip().lower()] = _safe_non_negative_float(cost_per_call_usd, 0.0)
 
     def set_global_discount(self, discount_percent: float) -> None:
         """Sets a global discount percentage applied to all models and tools.
@@ -569,9 +714,13 @@ class RateCardRegistry:
         Example:
             registry.set_global_discount(15.0)  # 15% discount -> multiplier 0.85
         """
+        pct = float(discount_percent)
+        if not math.isfinite(pct):
+            raise ValueError(f"Invalid discount_percent '{discount_percent}': must be a finite number.")
+        pct = min(100.0, max(0.0, pct))
         with self._lock:
-            self._global_discount = max(0.0, 1.0 - (discount_percent / 100.0))
-            logger.info(f"Set global discount: {discount_percent}% (multiplier={self._global_discount:.4f})")
+            self._global_discount = max(0.0, 1.0 - (pct / 100.0))
+            logger.info(f"Set global discount: {pct}% (multiplier={self._global_discount:.4f})")
 
     def set_provider_discount(self, provider: str, discount_percent: float) -> None:
         """Sets an enterprise discount percentage for a specific provider (e.g. 'google').
@@ -579,37 +728,98 @@ class RateCardRegistry:
         Example:
             registry.set_provider_discount('google', 20.0)  # 20% discount on all Google models
         """
+        pct = float(discount_percent)
+        if not math.isfinite(pct):
+            raise ValueError(f"Invalid discount_percent '{discount_percent}': must be a finite number.")
+        pct = min(100.0, max(0.0, pct))
         with self._lock:
-            mult = max(0.0, 1.0 - (discount_percent / 100.0))
+            mult = max(0.0, 1.0 - (pct / 100.0))
             self._provider_discounts[provider.strip().lower()] = mult
-            logger.info(f"Set provider '{provider}' discount: {discount_percent}% (multiplier={mult:.4f})")
+            logger.info(f"Set provider '{provider}' discount: {pct}% (multiplier={mult:.4f})")
 
-    def resolve_model(self, model_name: str | None) -> ModelRate:
+    def _resolve_for_region_override(self, key: str, embedded_region: str | None) -> ModelRate:
+        """Returns cached ModelRate, or evaluates raw model dict against an embedded resource-path region."""
+        if embedded_region and key in self._raw_models:
+            raw = self._raw_models[key]
+            if "non_global" in raw or "standard_pricing_2027" in raw:
+                return ModelRate.from_dict(
+                    raw,
+                    region=embedded_region,
+                    effective_date=self._evaluated_date,
+                )
+        return self._models[key]
+
+    def resolve_model(self, model_name: str | None, *, warn_on_fallback: bool = True) -> ModelRate:
         """Resolves the best matching ModelRate for a model identifier."""
         if not model_name:
             return self._fallback
 
         clean = model_name.strip().lower()
+        # Handle comma-joined multi-model display strings (e.g. "gemini-2.5-pro, gemini-2.5-flash")
+        if "," in clean:
+            clean = clean.split(",", 1)[0].strip()
+            if not clean:
+                return self._fallback
+
+        embedded_region: str | None = None
+        if "/locations/" in clean and self._explicit_region is None and not (
+            os.environ.get("GOOGLE_CLOUD_LOCATION") or os.environ.get("ADK_FINOPS_REGION")
+        ):
+            loc_match = _VERTEX_LOCATION_RE.search(clean)
+            if loc_match:
+                embedded_region = loc_match.group(1).lower()
+
+        bare = clean.rsplit("/", 1)[-1] if "/" in clean else clean
+
         with self._lock:
-            # Ensure late-loaded GOOGLE_CLOUD_LOCATION / ADK_FINOPS_REGION env vars are reflected
-            _ = self.region
-            # 1. Exact match
+            self._ensure_dynamic_env_and_date()
+
+            # 1. If prefixed (e.g. 'vertex_ai/gemini-3.7-flash') and bare entry carries curated
+            #    regional / 2027 rules missing from the prefixed entry, prefer the curated bare entry.
+            if "/" in clean and bare in self._raw_models:
+                bare_raw = self._raw_models[bare]
+                clean_raw = self._raw_models.get(clean, {})
+                if (
+                    ("non_global" in bare_raw or "standard_pricing_2027" in bare_raw)
+                    and "non_global" not in clean_raw
+                    and "standard_pricing_2027" not in clean_raw
+                ):
+                    return self._resolve_for_region_override(bare, embedded_region)
+
+            # 2. Exact match on full key
             if clean in self._models:
-                return self._models[clean]
+                return self._resolve_for_region_override(clean, embedded_region)
 
-            # 2. Bare model name match after provider prefix (e.g. 'models/gemini-2.5-pro' -> 'gemini-2.5-pro')
-            if "/" in clean:
-                bare = clean.rsplit("/", 1)[-1]
-                if bare in self._models:
-                    return self._models[bare]
+            # 3. Exact match on bare model name after stripping provider/resource prefix
+            if bare != clean and bare in self._models:
+                return self._resolve_for_region_override(bare, embedded_region)
 
-            # 3. Longest prefix / substring match (e.g. 'gemini-2.5-pro-001' -> 'gemini-2.5-pro')
-            for key, rate in sorted(self._models.items(), key=lambda kv: len(kv[0]), reverse=True):
-                if clean.startswith(key) or key in clean:
-                    return rate
+            # 4. Exact match under canonical provider prefixes (e.g. bare 'gemini-2.0-flash-lite' -> 'gemini/gemini-2.0-flash-lite')
+            for prov_prefix in ("gemini/", "vertex_ai/", "openai/", "anthropic/", "deepseek/", "mistral/", "cohere/"):
+                cand = f"{prov_prefix}{bare}"
+                if cand in self._models:
+                    return self._resolve_for_region_override(cand, embedded_region)
 
-            # 3. Unrecognized model -> warn once and return fallback rate card
-            if clean not in self._warned_fallback_models:
+            # 5. Boundary-aware longest prefix match (e.g. 'gemini-2.5-pro-001' -> 'gemini-2.5-pro')
+            candidates_to_test = [clean] if bare == clean else [clean, bare]
+            for target in candidates_to_test:
+                for key in self._sorted_keys:
+                    if target.startswith(key):
+                        rem = target[len(key):]
+                        if not rem:
+                            return self._resolve_for_region_override(key, embedded_region)
+                        if rem[0] in "-_.:@" and not _has_distinct_qualifier_suffix(rem, key):
+                            return self._resolve_for_region_override(key, embedded_region)
+                    elif len(key) >= 4 and "/" not in key:
+                        # Match after provider dot-prefix (e.g. 'anthropic.claude-3-5-sonnet-20241022-v2:0')
+                        idx = target.find(f".{key}")
+                        if idx != -1:
+                            rem = target[idx + 1 + len(key):]
+                            if not rem or (rem[0] in "-_.:@" and not _has_distinct_qualifier_suffix(rem, key)):
+                                return self._resolve_for_region_override(key, embedded_region)
+
+            # 6. Unrecognized model -> warn once (unless suppressed) and return fallback rate card
+            if warn_on_fallback and clean not in self._warned_fallback_models:
                 self._warned_fallback_models.add(clean)
                 warn_msg = (
                     f"Model '{model_name}' is not in the default rate card; applying fallback pricing "
@@ -627,15 +837,19 @@ class RateCardRegistry:
     def get_effective_discount(self, provider: str) -> float:
         """Calculates effective multiplier after combining global and provider discounts."""
         with self._lock:
-            provider_mult = self._provider_discounts.get(provider.strip().lower(), 1.0)
+            provider_mult = self._provider_discounts.get((provider or "").strip().lower(), 1.0)
             return self._global_discount * provider_mult
 
-    def get_tool_fee(self, tool_name: str) -> float:
-        """Retrieves fee for a tool after applying any global discount."""
+    def get_tool_fee(self, tool_name: str, provider: str | None = None) -> float:
+        """Retrieves fee for a tool after applying global and optional provider discounts."""
         clean = tool_name.strip().lower()
+        eff_provider = (provider or "").strip().lower()
+        if not eff_provider and clean in _GOOGLE_GROUNDING_TOOLS:
+            eff_provider = "google"
         with self._lock:
             base_fee = self._tools.get(clean, 0.0)
-            return round(base_fee * self._global_discount, 7)
+            mult = self.get_effective_discount(eff_provider) if eff_provider else self._global_discount
+            return round(base_fee * mult, 7)
 
     def get_rate(self, model_name: str | None) -> ModelRate:
         """Alias for `resolve_model(model_name)`."""

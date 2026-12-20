@@ -81,10 +81,40 @@ class BaseExporter(ABC):
             eff_parent = eff_root
 
         merged_tags = dict(tags) if tags else {}
-        if eff_root:
-            merged_tags.setdefault("root_agent_name", eff_root)
-        if eff_parent:
-            merged_tags.setdefault("parent_agent_name", eff_parent)
+        raw_status = scope_data.get("status")
+        has_explicit_status = raw_status not in (None, "", "pending") or "status" in merged_tags
+
+        if include_status_fields:
+            if eff_root:
+                merged_tags.setdefault("root_agent_name", eff_root)
+            if eff_parent:
+                merged_tags.setdefault("parent_agent_name", eff_parent)
+        elif has_explicit_status:
+            # For BigQuery (`include_status_fields=False`), preserve standalone status/error/hierarchy inside `tags`
+            # whenever task status was explicitly recorded (without polluting raw custom tags on pending runs).
+            st_val = (raw_status if raw_status not in (None, "", "pending") else merged_tags.get("status")) or "success"
+            merged_tags.setdefault("status", st_val)
+            fail_val = scope_data.get("is_failure")
+            if fail_val is None:
+                fail_val = bool(merged_tags.get("is_failure", False))
+            merged_tags.setdefault("is_failure", bool(fail_val))
+            err_val = scope_data.get("error") or merged_tags.get("error")
+            if err_val:
+                merged_tags.setdefault("error", err_val)
+            if eff_root:
+                merged_tags.setdefault("root_agent_name", eff_root)
+            if eff_parent:
+                merged_tags.setdefault("parent_agent_name", eff_parent)
+
+        p_tok = int(scope_data.get("prompt_tokens", 0))
+        c_tok = int(scope_data.get("completion_tokens", 0))
+        th_tok = int(scope_data.get("thoughts_tokens", 0))
+        ca_tok = int(scope_data.get("cached_tokens", 0))
+        tot_tok = int(scope_data.get("total_tokens", p_tok + c_tok + th_tok))
+        tot_cost = float(scope_data.get("total_cost_usd", 0.0))
+        tool_cost = float(scope_data.get("tool_cost_usd", 0.0))
+        raw_llm_cost = scope_data.get("llm_cost_usd")
+        llm_cost = float(raw_llm_cost) if raw_llm_cost is not None else max(0.0, round(tot_cost - tool_cost, 7))
 
         row: dict[str, Any] = {
             "timestamp": now_utc,
@@ -93,14 +123,14 @@ class BaseExporter(ABC):
             "scope": scope_name,
             "agent_name": agent_name,
             "model_name": model_name,
-            "prompt_tokens": int(scope_data.get("prompt_tokens", 0)),
-            "completion_tokens": int(scope_data.get("completion_tokens", 0)),
-            "thoughts_tokens": int(scope_data.get("thoughts_tokens", 0)),
-            "cached_tokens": int(scope_data.get("cached_tokens", 0)),
-            "total_tokens": int(scope_data.get("total_tokens", 0)),
-            "llm_cost_usd": float(scope_data.get("llm_cost_usd", 0.0)),
-            "tool_cost_usd": float(scope_data.get("tool_cost_usd", 0.0)),
-            "total_cost_usd": float(scope_data.get("total_cost_usd", 0.0)),
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "thoughts_tokens": th_tok,
+            "cached_tokens": ca_tok,
+            "total_tokens": tot_tok,
+            "llm_cost_usd": llm_cost,
+            "tool_cost_usd": tool_cost,
+            "total_cost_usd": tot_cost,
             "gross_cost_usd": float(scope_data.get("gross_cost_usd", 0.0)),
             "savings_usd": float(scope_data.get("savings_usd", 0.0)),
             "savings_pct": float(scope_data.get("savings_pct", 0.0)),
@@ -123,9 +153,10 @@ class BaseExporter(ABC):
         }
 
         if include_status_fields:
-            status = scope_data.get("status") or merged_tags.get("status") or "success"
+            eff_st = raw_status if raw_status not in (None, "", "pending") else None
+            status = eff_st or merged_tags.get("status") or "success"
             is_failure = scope_data.get("is_failure")
-            if is_failure is None:
+            if is_failure is None or raw_status == "pending":
                 is_failure = bool(merged_tags.get("is_failure", False))
             error = scope_data.get("error") or merged_tags.get("error")
             row["status"] = status
@@ -168,6 +199,10 @@ class BaseExporter(ABC):
                 or (next(iter(agent_breakdown.keys()), None) if agent_breakdown else None)
             )
 
+            scope_status = scope_data.get("status")
+            scope_is_fail = scope_data.get("is_failure")
+            scope_error = scope_data.get("error")
+
             rows.append(
                 self._serialize_row(
                     scope_data=scope_data,
@@ -189,13 +224,28 @@ class BaseExporter(ABC):
                 a_parent = a_data.get("parent_agent_name")
                 if a_parent is None and a_name != a_root:
                     a_parent = a_root
+                a_merged = dict(a_data)
+                if a_merged.get("status") in (None, "", "pending") and scope_status not in (None, "", "pending"):
+                    a_merged["status"] = scope_status
+                    a_merged["is_failure"] = bool(scope_is_fail)
+                    if scope_error and not a_merged.get("error"):
+                        a_merged["error"] = scope_error
+                agent_budget = (
+                    budget_info
+                    if (
+                        isinstance(budget_info, dict)
+                        and budget_info.get("scope") == "agent"
+                        and budget_info.get("agent_name") == a_name
+                    )
+                    else None
+                )
                 rows.append(
                     self._serialize_row(
-                        scope_data=a_data,
+                        scope_data=a_merged,
                         scope_name=scope_name,
                         session_id=session_id,
                         turn_id=turn_id,
-                        budget_info=budget_info,
+                        budget_info=agent_budget,
                         agent_name=a_name,
                         model_name=a_data.get("model_name"),
                         root_agent_name=a_root,
@@ -206,17 +256,64 @@ class BaseExporter(ABC):
                 )
 
             if not agent_breakdown and len(models_used) > 1:
-                for m_name, m_data in scope_data.get("breakdown_by_model", {}).items():
+                fallback_agent = scope_root or "default_agent"
+                standalone_tool_cost = float(scope_data.get("tool_cost_usd", 0.0) or 0.0)
+                standalone_tool_calls = int(scope_data.get("total_tool_calls", scope_data.get("tool_calls", 0)) or 0)
+                standalone_tool_lat = float(scope_data.get("tool_latency_ms", 0.0) or 0.0)
+                raw_scope_tools = scope_data.get("breakdown_by_tool")
+                rekeyed_tools: dict[str, Any] | None = None
+                if isinstance(raw_scope_tools, dict) and raw_scope_tools:
+                    merged_tmap: dict[str, dict[str, Any]] = {}
+                    for _, t_map in raw_scope_tools.items():
+                        if isinstance(t_map, dict):
+                            for t_k, t_v in t_map.items():
+                                if isinstance(t_v, dict):
+                                    cur_t = merged_tmap.setdefault(t_k, {"calls": 0, "total_cost_usd": 0.0})
+                                    cur_t["calls"] += int(t_v.get("calls", 0) or 0)
+                                    cur_t["total_cost_usd"] = round(
+                                        cur_t["total_cost_usd"] + float(t_v.get("total_cost_usd", 0.0) or 0.0), 7
+                                    )
+                    if merged_tmap:
+                        rekeyed_tools = {fallback_agent: merged_tmap}
+
+                for idx, (m_name, m_data) in enumerate(scope_data.get("breakdown_by_model", {}).items()):
+                    m_merged = dict(m_data)
+                    m_llm_cost = float(m_merged.get("llm_cost_usd", m_merged.get("total_cost_usd", 0.0)) or 0.0)
+                    m_merged["llm_cost_usd"] = m_llm_cost
+                    if idx == 0 and (standalone_tool_cost > 0 or standalone_tool_calls > 0):
+                        m_merged["tool_cost_usd"] = standalone_tool_cost
+                        m_merged["total_tool_calls"] = standalone_tool_calls
+                        m_merged["tool_latency_ms"] = standalone_tool_lat
+                        m_merged["total_cost_usd"] = round(m_llm_cost + standalone_tool_cost, 7)
+                        m_merged["gross_cost_usd"] = round(
+                            float(m_merged.get("gross_cost_usd", m_llm_cost) or 0.0) + standalone_tool_cost, 7
+                        )
+                        if m_merged["gross_cost_usd"] > 0:
+                            m_merged["savings_pct"] = round(
+                                (float(m_merged.get("savings_usd", 0.0) or 0.0) / m_merged["gross_cost_usd"]) * 100, 1
+                            )
+                        if rekeyed_tools:
+                            m_merged["breakdown_by_tool"] = rekeyed_tools
+                    else:
+                        m_merged["tool_cost_usd"] = 0.0
+                        m_merged["total_tool_calls"] = 0
+                        m_merged["breakdown_by_tool"] = None
+
+                    if scope_status not in (None, "", "pending"):
+                        m_merged.setdefault("status", scope_status)
+                        m_merged.setdefault("is_failure", bool(scope_is_fail))
+                        if scope_error:
+                            m_merged.setdefault("error", scope_error)
                     rows.append(
                         self._serialize_row(
-                            scope_data=m_data,
+                            scope_data=m_merged,
                             scope_name=scope_name,
                             session_id=session_id,
                             turn_id=turn_id,
-                            budget_info=budget_info,
-                            agent_name=None,
+                            budget_info=None,
+                            agent_name=fallback_agent,
                             model_name=m_name,
-                            root_agent_name=scope_root,
+                            root_agent_name=fallback_agent,
                             parent_agent_name=None,
                             tags=tags,
                             include_status_fields=include_status_fields,

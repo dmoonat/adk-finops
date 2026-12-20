@@ -166,16 +166,17 @@ class TokenProfileRegistry:
                 target = fallback_template
 
             for k, v in profile.items():
+                norm_k = "tool_System_preamble_tokens" if k == "tool_system_preamble_tokens" else k
                 if (
                     merge
                     and isinstance(v, dict)
-                    and isinstance(target.get(k), dict)
+                    and isinstance(target.get(norm_k), dict)
                 ):
-                    merged_sub = dict(target[k])
+                    merged_sub = dict(target[norm_k])
                     merged_sub.update(v)
-                    target[k] = merged_sub
+                    target[norm_k] = merged_sub
                 else:
-                    target[k] = copy.deepcopy(v)
+                    target[norm_k] = copy.deepcopy(v)
 
             PROVIDER_TOKEN_PROFILES[key] = target
             return copy.deepcopy(target)
@@ -277,27 +278,41 @@ def get_min_cacheable_tokens(
     """
     if rate is not None:
         explicit_floor = getattr(rate, "min_cacheable_tokens", None)
-        if isinstance(explicit_floor, int) and explicit_floor > 0:
-            return explicit_floor
+        if isinstance(explicit_floor, int):
+            return explicit_floor if explicit_floor > 0 else None
+        if getattr(rate, "is_fallback", False):
+            return None
         in_rate = getattr(rate, "input_per_1m", None)
         cached_rate = getattr(rate, "cached_input_per_1m", None)
         if in_rate is not None and cached_rate is not None and float(cached_rate) >= float(in_rate):
             return None
 
     m_clean = (model_name or "").strip().lower()
+    if "," in m_clean:
+        m_clean = m_clean.split(",", 1)[0].strip()
     if "/" in m_clean:
         m_clean = m_clean.split("/")[-1]
 
+    # Infer underlying model family first so hosted variants (e.g. Bedrock Claude Haiku,
+    # OpenRouter DeepSeek) use the model family's caching floor rather than host provider.
+    family_provider: str | None = None
+    if any(tag in m_clean for tag in ("gemini-", "palm-", "learnlm-")):
+        family_provider = "google"
+    elif "claude-" in m_clean:
+        family_provider = "anthropic"
+    elif "deepseek" in m_clean:
+        family_provider = "deepseek"
+    elif m_clean.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-")) or ".gpt-" in m_clean:
+        family_provider = "openai"
+
     p_clean = (provider or "").strip().lower()
-    if not p_clean:
-        if m_clean.startswith(("gemini-", "palm-", "learnlm-")):
-            p_clean = "google"
-        elif m_clean.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-")):
-            p_clean = "openai"
-        elif m_clean.startswith("claude-"):
-            p_clean = "anthropic"
-        elif m_clean.startswith("deepseek-"):
-            p_clean = "deepseek"
+    if family_provider and p_clean not in PROVIDER_TOKEN_PROFILES:
+        p_clean = family_provider
+    elif family_provider and p_clean in ("bedrock", "vertex_ai", "azure", "openrouter", "together_ai", "fireworks_ai"):
+        p_clean = family_provider
+    elif not p_clean:
+        if family_provider:
+            p_clean = family_provider
         elif rate is not None and getattr(rate, "provider", None):
             p_clean = str(getattr(rate, "provider", "")).strip().lower()
         else:

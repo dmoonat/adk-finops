@@ -25,20 +25,26 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
 
 try:
+    from google.adk.agents import BaseAgent
     from google.adk.agents.invocation_context import InvocationContext
     from google.adk.models.llm_request import LlmRequest
     from google.adk.models.llm_response import LlmResponse
     from google.adk.plugins import BasePlugin
-    from google.adk.plugins.base_plugin import CallbackContext
+    try:
+        from google.adk.agents.callback_context import CallbackContext
+    except ImportError:
+        from google.adk.plugins.base_plugin import CallbackContext
     from google.adk.tools import BaseTool
     from google.adk.tools.tool_context import ToolContext
     from google.genai import types
 except ImportError:
+    BaseAgent = Any  # type: ignore[misc,assignment]
     InvocationContext = Any  # type: ignore[misc,assignment]
     LlmRequest = Any  # type: ignore[misc,assignment]
     CallbackContext = Any  # type: ignore[misc,assignment]
@@ -195,12 +201,18 @@ class FinOpsCostPlugin(BasePlugin):
         self.bigquery_auto_create_table = bigquery_auto_create_table
         self.bq_exporter = None
         self.exporters: list[Any] = list(exporters) if exporters else []
-        self._exported_sessions: set[str] = set()
+        self._exported_sessions: dict[Any, bool] = {}
         self._last_partial_usage: dict[str, tuple[Any, str | None]] = {}
+        self._last_partial_grounding: dict[str, tuple[Any, Any, str | None]] = {}
         self._model_start_ns: dict[str, int] = {}
         self._model_ttft_ms: dict[str, float] = {}
-        self._tool_start_ns: dict[str, int] = {}
+        self._tool_start_ns: dict[str, list[int]] = {}
         self._run_start_ns: dict[str, int] = {}
+        self._downgraded_sessions: dict[str, str] = {}
+        self._downgraded_turns: dict[str, str] = {}
+        self._downgraded_agents: dict[str, str] = {}
+        self._charged_error_tools: dict[str, bool] = {}
+        self._server_grounded_turns: dict[str, int] = {}
 
         if self.bigquery_table:
             from .exporters.bigquery import BigQueryExporter
@@ -243,15 +255,16 @@ class FinOpsCostPlugin(BasePlugin):
 
             local_path = resolved_jsonl or resolved_csv
             if local_path:
-                log_dir: str | Path | None = (
+                log_dir: str | Path = (
                     Path(local_path).parent if Path(local_path).suffix else local_path
                 )
             else:
-                log_dir = None
+                log_dir = "logs"
             self.dashboard_url = start_background_dashboard(
                 port=dashboard_port,
                 log_dir=log_dir,
                 bigquery_table=self.bigquery_table,
+                api_key=dashboard_api_key,
             )
 
         # Configure budgets in CostTracker if specified
@@ -268,8 +281,9 @@ class FinOpsCostPlugin(BasePlugin):
                 max_prompt_tokens=self.max_prompt_tokens,
             )
 
-        # Apply custom rate card configuration & region auto-detection (GOOGLE_CLOUD_LOCATION -> ADK_FINOPS_REGION -> global)
-        CostTracker.set_region(region)
+        # Apply custom rate card configuration & region auto-detection (only override region if explicitly given)
+        if region is not None:
+            CostTracker.set_region(region)
         if effective_date is not None:
             CostTracker.set_effective_date(effective_date)
 
@@ -291,7 +305,7 @@ class FinOpsCostPlugin(BasePlugin):
                 CostTracker.load_rate_card_url(str(rate_card_path))
             else:
                 CostTracker.load_rate_card_file(str(rate_card_path))
-        elif rate_card:
+        if rate_card:
             CostTracker.get_registry().load_from_dict(rate_card)
 
         if discount_percent is not None:
@@ -300,10 +314,17 @@ class FinOpsCostPlugin(BasePlugin):
     def _extract_ids(self, ctx: Any) -> tuple[str, str]:
         """Extracts (turn_id, session_id) from any ADK invocation/callback/tool context."""
         session_id = None
-        if hasattr(ctx, "session") and hasattr(ctx.session, "id"):
-            session_id = ctx.session.id
+        sess_obj = getattr(ctx, "session", None)
+        if sess_obj is not None and getattr(sess_obj, "id", None) is not None:
+            session_id = str(sess_obj.id)
+        else:
+            inv_ctx = getattr(ctx, "invocation_context", None) or getattr(ctx, "_invocation_context", None)
+            inv_sess = getattr(inv_ctx, "session", None) if inv_ctx is not None else None
+            if inv_sess is not None and getattr(inv_sess, "id", None) is not None:
+                session_id = str(inv_sess.id)
 
-        turn_id = getattr(ctx, "invocation_id", None) or session_id or "default_turn"
+        raw_turn = getattr(ctx, "invocation_id", None)
+        turn_id = str(raw_turn) if raw_turn is not None else (session_id or "default_turn")
         session_id = session_id or turn_id
         return turn_id, session_id
 
@@ -377,29 +398,86 @@ class FinOpsCostPlugin(BasePlugin):
             store.pop(oldest, None)
         store[key] = value
 
-    def _pop_tool_latency_ms(
+    def _tool_timing_key(self, turn_id: str, agent_name: str, tool_name: str, tool_context: Any = None) -> str:
+        clean_tool = (tool_name or "tool").strip().lower()
+        call_id = getattr(tool_context, "function_call_id", None) if tool_context is not None else None
+        if isinstance(call_id, str) and call_id.strip():
+            return f"{turn_id}:{agent_name}:{clean_tool}:{call_id.strip()}"
+        return f"{turn_id}:{agent_name}:{clean_tool}"
+
+    def _pop_tool_elapsed_ms(
         self,
         turn_id: str,
         agent_name: str,
         tool_name: str,
-        session_id: str | None = None,
+        tool_context: Any = None,
     ) -> float | None:
-        """Pops the tool start timestamp and records elapsed tool latency in milliseconds."""
-        clean_tool = (tool_name or "tool").strip().lower()
-        t_key = f"{turn_id}:{agent_name}:{clean_tool}"
-        start_ns = self._tool_start_ns.pop(t_key, None)
-        if start_ns is None:
+        """Pops the tool start timestamp and returns elapsed tool execution latency in milliseconds."""
+        t_key = self._tool_timing_key(turn_id, agent_name, tool_name, tool_context)
+        stack = self._tool_start_ns.get(t_key)
+        if not stack and ":" in t_key:
+            # Fallback to base key if function_call_id differed between before/after
+            base_key = f"{turn_id}:{agent_name}:{(tool_name or 'tool').strip().lower()}"
+            stack = self._tool_start_ns.get(base_key)
+            t_key = base_key
+        if not stack:
             return None
-        elapsed_ms = round(max(0.0, (time.perf_counter_ns() - int(start_ns)) / 1_000_000.0), 2)
-        if elapsed_ms > 0:
-            CostTracker.record_tool_latency(
-                run_id=turn_id,
-                session_id=session_id,
-                agent_name=agent_name,
-                tool_name=clean_tool,
-                latency_ms=elapsed_ms,
-            )
-        return elapsed_ms
+        start_ns = stack.pop(0)
+        if not stack:
+            self._tool_start_ns.pop(t_key, None)
+        return round(max(0.0, (time.perf_counter_ns() - int(start_ns)) / 1_000_000.0), 2)
+
+    def _classify_paid_tool(self, tool: Any) -> tuple[str | None, float | None, str | None]:
+        """Resolves (tool_type, estimated_static_fee_usd, provider) if `tool` is billable or grounding."""
+        from .billable import extract_billable_spec
+        from .rate_card import _GOOGLE_GROUNDING_TOOLS
+
+        tool_name = getattr(tool, "name", None) or getattr(tool, "__name__", "tool")
+        clean_name = (tool_name if isinstance(tool_name, str) else "tool").strip().lower()
+        tool_class_name = tool.__class__.__name__.lower()
+        tool_module = getattr(tool.__class__, "__module__", "").lower()
+        reg = CostTracker.get_registry()
+
+        billable_spec = extract_billable_spec(tool)
+        if billable_spec is not None:
+            t_type = (billable_spec.tool_name or clean_name).strip().lower()
+            return t_type, float(billable_spec.fee or 0.0), billable_spec.provider
+        if clean_name in self.tool_rates:
+            return clean_name, self.tool_rates[clean_name], None
+        if "mcp" in tool_module or "mcp" in tool_class_name:
+            if clean_name in reg.registered_tools and clean_name not in _GOOGLE_GROUNDING_TOOLS:
+                return clean_name, reg.get_tool_fee(clean_name), None
+            return None, None, None
+        if (
+            "enterprise_web_search" in clean_name
+            or "web_grounding_enterprise" in clean_name
+            or "enterprisewebsearch" in tool_class_name
+            or hasattr(tool, "enterprise_web_search")
+        ):
+            return "web_grounding_enterprise", reg.get_tool_fee("web_grounding_enterprise", provider="google"), "google"
+        if (
+            "google_maps" in clean_name
+            or "maps_grounding" in clean_name
+            or "googlemaps" in tool_class_name
+            or hasattr(tool, "google_maps")
+        ):
+            return "google_maps_grounding", reg.get_tool_fee("google_maps_grounding", provider="google"), "google"
+        if (
+            "google_search" in clean_name
+            or "googlesearch" in tool_class_name
+            or hasattr(tool, "google_search")
+        ):
+            return "vertex_grounding_google_search", reg.get_tool_fee("vertex_grounding_google_search", provider="google"), "google"
+        if (
+            any(k in clean_name for k in ("vertex_search", "vertex_ai_search", "vertex_grounding"))
+            or any(k in tool_class_name for k in ("vertexsearch", "vertexaisearch", "groundingtool"))
+            or hasattr(tool, "vertex_ai_search")
+            or hasattr(tool, "data_store_id")
+        ):
+            return "vertex_grounding_private", reg.get_tool_fee("vertex_grounding_private", provider="google"), "google"
+        if clean_name in reg.registered_tools:
+            return clean_name, reg.get_tool_fee(clean_name), None
+        return None, None, None
 
     async def before_tool_callback(
         self,
@@ -408,13 +486,43 @@ class FinOpsCostPlugin(BasePlugin):
         tool_args: dict[str, Any],
         tool_context: ToolContext,
     ) -> dict[str, Any] | None:
-        """Records tool start timestamp to measure tool execution latency."""
-        turn_id, _ = self._extract_ids(tool_context)
+        """Records tool start timestamp and enforces pre-tool budget guardrails on paid tools."""
+        turn_id, session_id = self._extract_ids(tool_context)
         agent_name = self._extract_agent_name(tool_context)
         tool_name = getattr(tool, "name", None) or getattr(tool, "__name__", "tool")
-        clean_tool = (tool_name or "tool").strip().lower()
-        t_key = f"{turn_id}:{agent_name}:{clean_tool}"
-        self._record_bounded_ts(self._tool_start_ns, t_key, time.perf_counter_ns())
+        t_key = self._tool_timing_key(turn_id, agent_name, str(tool_name), tool_context)
+        if t_key in self._tool_start_ns:
+            self._tool_start_ns[t_key].append(time.perf_counter_ns())
+        else:
+            self._record_bounded_ts(self._tool_start_ns, t_key, [time.perf_counter_ns()])
+
+        if self.on_budget_exceeded == "halt":
+            paid_type, est_fee, _ = self._classify_paid_tool(tool)
+            if paid_type is not None:
+                is_exceeded, reason, status = CostTracker.check_budget(
+                    run_id=turn_id, session_id=session_id, agent_name=agent_name
+                )
+                if not is_exceeded and est_fee and est_fee > 0:
+                    lim = status.get("budget_limit_usd")
+                    cur = status.get("current_cost_usd", 0.0)
+                    if lim is not None and (cur + est_fee) > lim:
+                        is_exceeded = True
+                        reason = (
+                            f"Pre-tool budget limit of ${lim:.4f} would be exceeded by '{tool_name}' "
+                            f"(current: ${cur:.4f} + tool fee: ${est_fee:.4f})"
+                        )
+                if is_exceeded:
+                    self._pop_tool_elapsed_ms(turn_id, agent_name, str(tool_name), tool_context)
+                    CostTracker.record_task_status(
+                        session_id=session_id,
+                        run_id=turn_id,
+                        status="budget_exceeded",
+                        error=reason,
+                    )
+                    halt_msg = f"🛑 [FinOps Budget Guard] Paid tool '{tool_name}' blocked: {reason}"
+                    print(halt_msg, flush=True)
+                    logger.warning(halt_msg)
+                    return {"status": "error", "error": halt_msg}
         return None
 
     async def before_run_callback(
@@ -437,6 +545,13 @@ class FinOpsCostPlugin(BasePlugin):
         is_exceeded, reason, status = CostTracker.check_budget(run_id=turn_id, session_id=session_id)
         if is_exceeded:
             if self.on_budget_exceeded == "halt":
+                self._run_start_ns.pop(turn_id, None)
+                CostTracker.record_task_status(
+                    session_id=session_id,
+                    run_id=turn_id,
+                    status="budget_exceeded",
+                    error=reason,
+                )
                 halt_msg = f"⚠️ [FinOps Budget Guard] Turn blocked: {reason}."
                 print(halt_msg, flush=True)
                 logger.warning(halt_msg)
@@ -448,9 +563,9 @@ class FinOpsCostPlugin(BasePlugin):
                     ]
                 )
             elif self.on_budget_exceeded == "downgrade":
-                if hasattr(invocation_context, "agent") and self.fallback_model:
-                    invocation_context.agent.model = self.fallback_model
-                    msg = f"⚠️ [FinOps Budget Guard] Downgraded agent model to {self.fallback_model}: {reason}."
+                if self.fallback_model:
+                    self._record_downgrade(status.get("scope"), turn_id, session_id, status.get("agent_name"))
+                    msg = f"⚠️ [FinOps Budget Guard] Downgraded turn requests to {self.fallback_model} (agent singleton preserved): {reason}."
                     print(msg, flush=True)
                     logger.warning(msg)
             else:  # "warn"
@@ -458,6 +573,58 @@ class FinOpsCostPlugin(BasePlugin):
                 print(msg, flush=True)
                 logger.warning(msg)
 
+        return None
+
+    def _record_downgrade(
+        self,
+        scope: str | None,
+        turn_id: str,
+        session_id: str,
+        agent_name: str | None = None,
+    ) -> None:
+        """Records a model downgrade scoped strictly to the breached budget boundary (agent, session, or turn)."""
+        if not self.fallback_model:
+            return
+        if scope == "agent" and agent_name:
+            self._record_bounded_ts(self._downgraded_agents, f"{session_id}:{agent_name}", self.fallback_model)
+        elif scope == "session":
+            self._record_bounded_ts(self._downgraded_sessions, session_id, self.fallback_model)
+            self._record_bounded_ts(self._downgraded_turns, turn_id, self.fallback_model)
+        else:
+            self._record_bounded_ts(self._downgraded_turns, turn_id, self.fallback_model)
+
+    def _lookup_active_downgrade(
+        self,
+        turn_id: str,
+        session_id: str,
+        agent_name: str | None = None,
+    ) -> str | None:
+        """Resolves any active downgrade model for `(turn_id, session_id, agent_name)`."""
+        return (
+            self._downgraded_turns.get(turn_id)
+            or self._downgraded_sessions.get(session_id)
+            or (self._downgraded_agents.get(f"{session_id}:{agent_name}") if agent_name else None)
+        )
+
+    def _clear_turn_ephemeral_state(self, turn_id: str) -> None:
+        """Cleans up turn-scoped downgrade and server-side grounding deduplication entries at turn end."""
+        self._downgraded_turns.pop(turn_id, None)
+        prefix = f"{turn_id}:"
+        for k in [k for k in list(self._server_grounded_turns.keys()) if k.startswith(prefix)]:
+            self._server_grounded_turns.pop(k, None)
+
+    def _resolve_agent_configured_model(self, ctx: Any) -> str | None:
+        """Extracts a string model identifier from `ctx.agent.model` (including LiteLlm(.model) wrappers)."""
+        agent_obj = getattr(ctx, "agent", None)
+        if agent_obj is None:
+            inv_ctx = getattr(ctx, "invocation_context", None) or getattr(ctx, "_invocation_context", None)
+            agent_obj = getattr(inv_ctx, "agent", None) if inv_ctx is not None else None
+        raw_model = getattr(agent_obj, "model", None) if agent_obj is not None else None
+        if isinstance(raw_model, str) and raw_model.strip():
+            return raw_model.strip()
+        wrapped_model = getattr(raw_model, "model", None) if raw_model is not None else None
+        if isinstance(wrapped_model, str) and wrapped_model.strip():
+            return wrapped_model.strip()
         return None
 
     async def before_model_callback(
@@ -468,21 +635,27 @@ class FinOpsCostPlugin(BasePlugin):
         Blocks massive prompts (e.g., >200K tokens) or projected budget breaches at $0.00 cloud cost
         by returning an early LlmResponse ("halt") or downgrading llm_request.model in-place ("downgrade").
         """
-        if not self.preflight_budget_guard:
-            return None
-
         turn_id, session_id = self._extract_ids(callback_context)
         agent_name = self._extract_agent_name(callback_context)
         m_key = f"{turn_id}:{agent_name}"
         self._record_bounded_ts(self._model_start_ns, m_key, time.perf_counter_ns())
         self._model_ttft_ms.pop(m_key, None)
+        self._last_partial_usage.pop(m_key, None)
+        self._last_partial_grounding.pop(m_key, None)
+
+        active_downgrade = self._lookup_active_downgrade(turn_id, session_id, agent_name)
+        if active_downgrade and hasattr(llm_request, "model"):
+            llm_request.model = active_downgrade
+
+        if not self.preflight_budget_guard:
+            return None
+
+        req_model = getattr(llm_request, "model", None)
         target_model = (
-            getattr(llm_request, "model", None)
-            or getattr(getattr(callback_context, "agent", None), "model", None)
+            (req_model if isinstance(req_model, str) and req_model.strip() else None)
+            or self._resolve_agent_configured_model(callback_context)
             or self.default_model
         )
-        if not isinstance(target_model, str) or not target_model:
-            target_model = self.default_model
 
         est = estimate_request_tokens(llm_request, model_name=target_model)
         est_prompt_tokens = est["prompt_tokens"]
@@ -504,7 +677,7 @@ class FinOpsCostPlugin(BasePlugin):
         est_call_cost = preflight_status.get("estimated_call_cost_usd", 0.0)
         scope = preflight_status.get("scope")
 
-        # 1. Downgrade mode: switch llm_request.model to fallback_model before the network call
+        # 1. Downgrade mode: switch ONLY per-request llm_request.model to fallback_model (never mutating shared agent.model)
         if (
             self.on_budget_exceeded == "downgrade"
             and scope != "max_prompt_tokens"
@@ -520,13 +693,7 @@ class FinOpsCostPlugin(BasePlugin):
             avoided_cost = max(0.0, round(est_call_cost - downgraded_cost, 7))
             if hasattr(llm_request, "model"):
                 llm_request.model = self.fallback_model
-            inv_ctx = getattr(callback_context, "invocation_context", None) or getattr(
-                callback_context, "_invocation_context", None
-            )
-            if inv_ctx is not None and hasattr(inv_ctx, "agent") and inv_ctx.agent is not None:
-                inv_ctx.agent.model = self.fallback_model
-            if hasattr(callback_context, "agent") and callback_context.agent is not None:
-                callback_context.agent.model = self.fallback_model
+            self._record_downgrade(scope, turn_id, session_id, agent_name)
 
             CostTracker.record_preflight_event(
                 run_id=turn_id,
@@ -582,16 +749,281 @@ class FinOpsCostPlugin(BasePlugin):
         logger.warning(warn_msg)
         return None
 
+    @staticmethod
+    def _extract_usage_tokens(usage: Any, model_name: str = "") -> tuple[int, int, int, int, int]:
+        """Extracts (prompt, completion, thoughts, cached, cache_creation) tokens across Gemini, OpenAI, and Anthropic."""
+        def _g(obj: Any, *keys: str) -> int | None:
+            for k in keys:
+                v = obj.get(k) if isinstance(obj, dict) else getattr(obj, k, None)
+                if v is not None and not isinstance(v, (dict, list, tuple)):
+                    try:
+                        # Guard against MagicMock returning truthy Mock objects on unknown attributes
+                        if type(v).__name__ in ("MagicMock", "Mock", "AsyncMock"):
+                            continue
+                        return max(0, int(v))
+                    except (TypeError, ValueError):
+                        pass
+            return None
+
+        def _sub(obj: Any, *keys: str) -> Any:
+            for k in keys:
+                s = obj.get(k) if isinstance(obj, dict) else getattr(obj, k, None)
+                if s is not None and type(s).__name__ not in ("MagicMock", "Mock", "AsyncMock"):
+                    return s
+            return None
+
+        has_gemini_p = _g(usage, "prompt_token_count") is not None
+        has_openai_p = _g(usage, "prompt_tokens") is not None
+        has_anth_in = _g(usage, "input_tokens") is not None
+        has_gemini_c = _g(usage, "candidates_token_count") is not None
+        has_gemini_th = _g(usage, "thoughts_token_count", "thoughts_tokens") is not None
+
+        p_details = _sub(usage, "prompt_tokens_details", "input_tokens_details")
+        c_details = _sub(usage, "completion_tokens_details", "output_tokens_details")
+
+        p_tok = _g(usage, "prompt_token_count", "prompt_tokens", "input_tokens") or 0
+        c_tok = _g(usage, "candidates_token_count", "completion_tokens", "output_tokens") or 0
+        th_tok = (
+            _g(usage, "thoughts_token_count", "thoughts_tokens", "reasoning_tokens")
+            if _g(usage, "thoughts_token_count", "thoughts_tokens", "reasoning_tokens") is not None
+            else ((_g(c_details, "reasoning_tokens") if c_details is not None else None) or 0)
+        )
+        ca_tok = (
+            _g(usage, "cached_content_token_count", "cached_tokens", "cache_read_input_tokens")
+            if _g(usage, "cached_content_token_count", "cached_tokens", "cache_read_input_tokens") is not None
+            else ((_g(p_details, "cached_tokens") if p_details is not None else None) or 0)
+        )
+        cc_tok = _g(usage, "cache_creation_input_tokens") or 0
+
+        if (
+            not has_gemini_p
+            and not has_openai_p
+            and has_anth_in
+            and (
+                _g(usage, "cache_read_input_tokens") is not None
+                or _g(usage, "cache_creation_input_tokens") is not None
+                or "claude" in (model_name or "").lower()
+            )
+        ):
+            p_tok = p_tok + ca_tok + cc_tok
+
+        if not has_gemini_c and not has_gemini_th and th_tok > 0 and c_tok >= th_tok:
+            c_tok = c_tok - th_tok
+
+        return p_tok, c_tok, th_tok, ca_tok, cc_tok
+
+    _PER_QUERY_GROUNDING_RE = re.compile(r"gemini-(?:[3-9]|\d{2,})", re.IGNORECASE)
+
+    @staticmethod
+    def _extract_grounding_metadata(llm_response: Any) -> Any | None:
+        """Extracts non-mock `grounding_metadata` from `llm_response` or its first candidate."""
+        if llm_response is None:
+            return None
+        g_meta = getattr(llm_response, "grounding_metadata", None)
+        if g_meta is None or type(g_meta).__name__ in ("MagicMock", "Mock", "AsyncMock"):
+            cands = getattr(llm_response, "candidates", None)
+            if isinstance(cands, (list, tuple)) and cands:
+                cand_gm = getattr(cands[0], "grounding_metadata", None)
+                if cand_gm is not None and type(cand_gm).__name__ not in ("MagicMock", "Mock", "AsyncMock"):
+                    g_meta = cand_gm
+                else:
+                    g_meta = None
+            else:
+                g_meta = None
+        if g_meta is None:
+            return None
+        queries = g_meta.get("web_search_queries") if isinstance(g_meta, dict) else getattr(g_meta, "web_search_queries", None)
+        chunks = g_meta.get("grounding_chunks") if isinstance(g_meta, dict) else getattr(g_meta, "grounding_chunks", None)
+        has_queries = isinstance(queries, (list, tuple)) and len(queries) > 0
+        has_chunks = isinstance(chunks, (list, tuple)) and len(chunks) > 0
+        return g_meta if (has_queries or has_chunks) else None
+
+    @classmethod
+    def _is_per_query_grounding_model(cls, model_name: str | None) -> bool:
+        """Returns True for Gemini 3+/4+ models (billed per executed search query vs. 1 per grounded prompt on <=2.5)."""
+        if not model_name:
+            return False
+        bare = model_name.strip().lower().rsplit("/", 1)[-1]
+        return bool(cls._PER_QUERY_GROUNDING_RE.search(bare))
+
+    def _record_server_side_grounding_if_present(
+        self,
+        *,
+        callback_context: Any,
+        llm_response: Any = None,
+        turn_id: str,
+        session_id: str,
+        agent_name: str,
+        model_name: str | None = None,
+        fallback_grounding: Any = None,
+    ) -> bool:
+        """Detects server-side Gemini Grounding (`llm_response.grounding_metadata`) and records grounding fees."""
+        g_meta = self._extract_grounding_metadata(llm_response) or fallback_grounding
+        if g_meta is None:
+            return False
+
+        queries = (
+            g_meta.get("web_search_queries")
+            if isinstance(g_meta, dict)
+            else getattr(g_meta, "web_search_queries", None)
+        )
+        chunks = (
+            g_meta.get("grounding_chunks")
+            if isinstance(g_meta, dict)
+            else getattr(g_meta, "grounding_chunks", None)
+        )
+        has_queries = isinstance(queries, (list, tuple)) and len(queries) > 0
+        has_chunks = isinstance(chunks, (list, tuple)) and len(chunks) > 0
+        if not has_queries and not has_chunks:
+            return False
+
+        # Inspect agent tools to distinguish Enterprise Web Search, Google Maps Grounding, Vertex AI Search, or Google Search
+        g_tool_type = "vertex_grounding_google_search"
+        g_display_name = "google_search"
+        custom_override_fee: float | None = None
+        agent_obj = getattr(callback_context, "agent", None) if callback_context is not None else None
+        if agent_obj is None and callback_context is not None:
+            inv_ctx = getattr(callback_context, "invocation_context", None) or getattr(callback_context, "_invocation_context", None)
+            agent_obj = getattr(inv_ctx, "agent", None) if inv_ctx is not None else None
+        agent_tools = getattr(agent_obj, "tools", None) if agent_obj is not None else None
+        if isinstance(agent_tools, (list, tuple)):
+            for t in agent_tools:
+                t_type, t_fee, _ = self._classify_paid_tool(t)
+                raw_tname = getattr(t, "name", None)
+                clean_tname = raw_tname.strip().lower() if isinstance(raw_tname, str) else ""
+                if t_type in (
+                    "web_grounding_enterprise",
+                    "google_maps_grounding",
+                    "vertex_grounding_private",
+                    "vertex_grounding_google_search",
+                ):
+                    g_tool_type = t_type
+                    g_display_name = raw_tname if isinstance(raw_tname, str) and raw_tname else t_type
+                    break
+                if clean_tname in self.tool_rates and any(
+                    gk in clean_tname for gk in ("google_search", "enterprise_web_search", "google_maps", "vertex_search", "vertex_ai_search", "grounding")
+                ):
+                    g_tool_type = clean_tname
+                    g_display_name = raw_tname or clean_tname
+                    custom_override_fee = t_fee
+                    break
+
+        if not has_queries and has_chunks and g_tool_type == "vertex_grounding_google_search":
+            # Check chunk types (maps vs retrieved_context vs web)
+            first_chunk = chunks[0]
+            has_maps = (
+                first_chunk.get("maps") is not None
+                if isinstance(first_chunk, dict)
+                else getattr(first_chunk, "maps", None) is not None
+            )
+            has_retrieved = (
+                first_chunk.get("retrieved_context") is not None
+                if isinstance(first_chunk, dict)
+                else getattr(first_chunk, "retrieved_context", None) is not None
+            )
+            if has_maps:
+                g_tool_type = "google_maps_grounding"
+                g_display_name = "google_maps_grounding"
+            elif has_retrieved:
+                g_tool_type = "vertex_grounding_private"
+                g_display_name = "vertex_ai_search"
+
+        # Gemini 3+ bills per executed search query; Gemini 2.5 and earlier bill 1 fee per grounded prompt
+        if has_queries and self._is_per_query_grounding_model(model_name):
+            call_count = len(queries)
+        else:
+            call_count = 1
+
+        dedup_key = f"{turn_id}:{agent_name}:{g_tool_type}"
+        prev_cnt = int(self._server_grounded_turns.get(dedup_key, 0) or 0)
+        self._record_bounded_ts(self._server_grounded_turns, dedup_key, prev_cnt + 1)
+        cost = CostTracker.record_tool_call(
+            run_id=turn_id,
+            session_id=session_id,
+            tool_name=g_tool_type,
+            count=call_count,
+            task_name=g_display_name,
+            custom_cost_usd=custom_override_fee,
+            agent_name=agent_name,
+            provider="google",
+        )
+        msg = (
+            f"[FinOps Grounding] turn={turn_id[:8]} session={session_id[:8]} "
+            f"agent={agent_name} tool={g_display_name} count={call_count} fee=${cost:.6f}"
+        )
+        print(msg, flush=True)
+        logger.info(msg)
+        return True
+
+    def _flush_partial_usage(self, turn_id: str, session_id: str, fallback_agent_model: str | None = None) -> None:
+        """Flushes any buffered partial streaming usage or grounding for `turn_id` (on stream end or mid-stream error)."""
+        prefix = f"{turn_id}:"
+        for k in [k for k in list(self._last_partial_usage.keys()) if k.startswith(prefix)]:
+            usage, model_version = self._last_partial_usage.pop(k)
+            start_ns = self._model_start_ns.pop(k, None)
+            ttft_ms = self._model_ttft_ms.pop(k, None)
+            flushed_lat = (
+                round(max(0.0, (time.perf_counter_ns() - int(start_ns)) / 1_000_000.0), 2)
+                if start_ns is not None
+                else None
+            )
+            agent_name = k[len(prefix) :] or "root_agent"
+            resolved_model = (
+                (model_version if isinstance(model_version, str) and model_version else None)
+                or self._lookup_active_downgrade(turn_id, session_id, agent_name)
+                or fallback_agent_model
+                or self.default_model
+            )
+            p_tok, c_tok, th_tok, ca_tok, cc_tok = self._extract_usage_tokens(usage, resolved_model)
+            CostTracker.record_usage(
+                run_id=turn_id,
+                session_id=session_id,
+                model_name=resolved_model,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                latency_ms=flushed_lat,
+                ttft_ms=ttft_ms,
+                thoughts_tokens=th_tok,
+                cached_tokens=ca_tok,
+                cache_creation_tokens=cc_tok,
+                task_name=agent_name,
+                agent_name=agent_name,
+            )
+        for gk in [gk for gk in list(self._last_partial_grounding.keys()) if gk.startswith(prefix)]:
+            g_meta, cb_ctx, g_model_ver = self._last_partial_grounding.pop(gk)
+            g_agent = gk[len(prefix) :] or "root_agent"
+            g_resolved_model = (
+                (g_model_ver if isinstance(g_model_ver, str) and g_model_ver else None)
+                or self._lookup_active_downgrade(turn_id, session_id, g_agent)
+                or fallback_agent_model
+                or self.default_model
+            )
+            self._record_server_side_grounding_if_present(
+                callback_context=cb_ctx,
+                turn_id=turn_id,
+                session_id=session_id,
+                agent_name=g_agent,
+                model_name=g_resolved_model,
+                fallback_grounding=g_meta,
+            )
+
     async def after_model_callback(
         self, *, callback_context: CallbackContext, llm_response: LlmResponse
     ) -> LlmResponse | None:
-        """Intercepts Gemini LLM responses to record token usage, cost, and budget limits."""
+        """Intercepts LLM responses to record token usage, server-side grounding, cost, and budget limits."""
         turn_id, session_id = self._extract_ids(callback_context)
         agent_name = self._extract_agent_name(callback_context)
         partial_key = f"{turn_id}:{agent_name}"
 
-        usage = getattr(llm_response, "usage_metadata", None)
-        model_version = getattr(llm_response, "model_version", None)
+        usage = getattr(llm_response, "usage_metadata", None) or getattr(llm_response, "usage", None)
+        if type(usage).__name__ in ("MagicMock", "Mock", "AsyncMock") and getattr(llm_response, "usage_metadata", None) is not None:
+            usage = getattr(llm_response, "usage_metadata", None)
+        raw_mv = getattr(llm_response, "model_version", None)
+        if not isinstance(raw_mv, str) or not raw_mv.strip():
+            alt_mv = getattr(llm_response, "model", None)
+            model_version = alt_mv.strip() if isinstance(alt_mv, str) and alt_mv.strip() else None
+        else:
+            model_version = raw_mv.strip()
 
         # In SSE / live streaming mode, ADK calls after_model_callback once per streamed
         # partial chunk (llm_response.partial == True) with cumulative usage_metadata,
@@ -604,10 +1036,14 @@ class FinOpsCostPlugin(BasePlugin):
                 )
                 self._record_bounded_ts(self._model_ttft_ms, partial_key, ttft_val)
             if usage is not None:
-                self._last_partial_usage[partial_key] = (usage, model_version)
+                self._record_bounded_ts(self._last_partial_usage, partial_key, (usage, model_version))
+            partial_gm = self._extract_grounding_metadata(llm_response)
+            if partial_gm is not None:
+                self._record_bounded_ts(self._last_partial_grounding, partial_key, (partial_gm, callback_context, model_version))
             return None
 
         partial_fallback = self._last_partial_usage.pop(partial_key, None)
+        partial_gm_entry = self._last_partial_grounding.pop(partial_key, None)
         start_ns = self._model_start_ns.pop(partial_key, None)
         ttft_ms = self._model_ttft_ms.pop(partial_key, None)
         llm_latency_ms = (
@@ -619,14 +1055,20 @@ class FinOpsCostPlugin(BasePlugin):
             usage, fallback_model_ver = partial_fallback
             if not model_version:
                 model_version = fallback_model_ver
+        if not model_version and partial_gm_entry is not None and partial_gm_entry[2]:
+            model_version = partial_gm_entry[2]
 
-        model_name = model_version or self.default_model
+        model_name = (
+            model_version
+            or self._lookup_active_downgrade(turn_id, session_id, agent_name)
+            or self._resolve_agent_configured_model(callback_context)
+            or self.default_model
+        )
 
         if usage:
-            prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
-            completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
-            thoughts_tokens = getattr(usage, "thoughts_token_count", 0) or 0
-            cached_tokens = getattr(usage, "cached_content_token_count", 0) or 0
+            prompt_tokens, completion_tokens, thoughts_tokens, cached_tokens, cache_creation_tokens = (
+                self._extract_usage_tokens(usage, model_name)
+            )
 
             record = CostTracker.record_usage(
                 run_id=turn_id,
@@ -638,6 +1080,7 @@ class FinOpsCostPlugin(BasePlugin):
                 ttft_ms=ttft_ms,
                 thoughts_tokens=thoughts_tokens,
                 cached_tokens=cached_tokens,
+                cache_creation_tokens=cache_creation_tokens,
                 task_name=agent_name,
                 agent_name=agent_name,
             )
@@ -691,12 +1134,30 @@ class FinOpsCostPlugin(BasePlugin):
             print(msg, flush=True)
             logger.info(msg)
 
+        # Detect and bill server-side Gemini Grounding (`grounding_metadata` on final or streamed partial chunk)
+        grounding_recorded = self._record_server_side_grounding_if_present(
+            callback_context=callback_context,
+            llm_response=llm_response,
+            turn_id=turn_id,
+            session_id=session_id,
+            agent_name=agent_name,
+            model_name=model_name,
+            fallback_grounding=partial_gm_entry[0] if partial_gm_entry is not None else None,
+        )
+
+        if usage or grounding_recorded:
             # Post-model Budget Guard check
             is_exceeded, reason, status = CostTracker.check_budget(
                 run_id=turn_id, session_id=session_id, agent_name=agent_name
             )
             if is_exceeded:
                 if self.on_budget_exceeded == "halt":
+                    CostTracker.record_task_status(
+                        session_id=session_id,
+                        run_id=turn_id,
+                        status="budget_exceeded",
+                        error=reason,
+                    )
                     msg = f"⚠️ [FinOps Budget Guard] {reason}"
                     print(msg, flush=True)
                     logger.warning(msg)
@@ -708,8 +1169,8 @@ class FinOpsCostPlugin(BasePlugin):
                         session_id=session_id,
                     )
                 elif self.on_budget_exceeded == "downgrade":
-                    if hasattr(callback_context, "agent") and self.fallback_model:
-                        callback_context.agent.model = self.fallback_model
+                    if self.fallback_model:
+                        self._record_downgrade(status.get("scope"), turn_id, session_id, agent_name)
                     msg = f"⚠️ [FinOps Budget Guard] Budget limit reached; subsequent model calls downgraded to {self.fallback_model}."
                     print(msg, flush=True)
                     logger.warning(msg)
@@ -747,12 +1208,20 @@ class FinOpsCostPlugin(BasePlugin):
     ) -> dict | None:
         """Intercepts tool executions to record explicit @billable, Search, and Grounding fees for turn and session."""
         from .billable import extract_billable_spec, is_error_tool_result
+        from .rate_card import _GOOGLE_GROUNDING_TOOLS
 
         turn_id, session_id = self._extract_ids(tool_context)
         agent_name = self._extract_agent_name(tool_context)
         tool_name = getattr(tool, "name", None) or getattr(tool, "__name__", "tool")
-        tool_latency_ms = self._pop_tool_latency_ms(turn_id, agent_name, tool_name, session_id=session_id)
-        clean_name = tool_name.strip().lower()
+        clean_name = str(tool_name).strip().lower()
+        err_dedup_key = self._tool_timing_key(turn_id, agent_name, clean_name, tool_context)
+        reg = CostTracker.get_registry()
+
+        # Avoid double-charging if a sibling plugin recovered from `on_tool_error_callback`
+        if self._charged_error_tools.pop(err_dedup_key, None):
+            return None
+
+        tool_latency_ms = self._pop_tool_elapsed_ms(turn_id, agent_name, str(tool_name), tool_context)
         tool_class_name = tool.__class__.__name__.lower()
         tool_module = getattr(tool.__class__, "__module__", "").lower()
 
@@ -764,41 +1233,77 @@ class FinOpsCostPlugin(BasePlugin):
         billable_spec = extract_billable_spec(tool)
         if billable_spec is not None:
             computed_fee = billable_spec.compute_fee(tool_args=tool_args, result=result)
-            if computed_fee <= 0.0:
-                return None
-            tool_type = (billable_spec.tool_name or clean_name).strip().lower()
-            custom_cost_usd = computed_fee
-            provider = billable_spec.provider
+            if computed_fee > 0.0:
+                tool_type = (billable_spec.tool_name or clean_name).strip().lower()
+                custom_cost_usd = computed_fee
+                provider = billable_spec.provider
         # 2. Check plugin-level tool_rates (overrides MCP skip so paid MCP tools in tool_rates are billed)
         elif clean_name in self.tool_rates:
-            if is_error_tool_result(result):
-                return None
-            tool_type = clean_name
-            custom_cost_usd = self.tool_rates[clean_name]
-        # 3. Check if tool is explicitly registered with a custom fee in CostTracker
-        elif clean_name in CostTracker.get_registry().registered_tools:
-            if is_error_tool_result(result):
-                return None
-            tool_type = clean_name
-        # 4. Skip un-decorated MCP tools, local function tools, and database tools
+            if not is_error_tool_result(result):
+                tool_type = clean_name
+                custom_cost_usd = self.tool_rates[clean_name]
+        # 3. Skip un-decorated MCP tools unless explicitly registered outside default grounding tools
         elif "mcp" in tool_module or "mcp" in tool_class_name:
-            return None
-        # 5. Check for Google Search / Web Grounding tools (by name, class, or ADK grounding config attributes)
+            if (
+                clean_name in reg.registered_tools
+                and clean_name not in _GOOGLE_GROUNDING_TOOLS
+                and not is_error_tool_result(result)
+            ):
+                tool_type = clean_name
+        # 4. Enterprise Web Search Grounding ($45 / 1,000 queries)
+        elif (
+            "enterprise_web_search" in clean_name
+            or "web_grounding_enterprise" in clean_name
+            or "enterprisewebsearch" in tool_class_name
+            or hasattr(tool, "enterprise_web_search")
+        ):
+            if not is_error_tool_result(result):
+                tool_type = "web_grounding_enterprise"
+                provider = "google"
+        # 5. Google Maps Grounding ($25 / 1,000 queries)
+        elif (
+            "google_maps" in clean_name
+            or "maps_grounding" in clean_name
+            or "googlemaps" in tool_class_name
+            or hasattr(tool, "google_maps")
+        ):
+            if not is_error_tool_result(result):
+                tool_type = "google_maps_grounding"
+                provider = "google"
+        # 6. Google Search / Web Grounding ($14 / 1,000 queries)
         elif (
             "google_search" in clean_name
             or "googlesearch" in tool_class_name
-            or "enterprisewebsearch" in tool_class_name
             or hasattr(tool, "google_search")
         ):
-            tool_type = "vertex_grounding_google_search"
-        # 6. Check for Vertex AI Search / Datastore Grounding tools
+            if not is_error_tool_result(result):
+                tool_type = "vertex_grounding_google_search"
+                provider = "google"
+        # 7. Vertex AI Search / Datastore Grounding ($2.50 / 1,000 queries)
         elif (
             any(k in clean_name for k in ("vertex_search", "vertex_ai_search", "vertex_grounding"))
             or any(k in tool_class_name for k in ("vertexsearch", "vertexaisearch", "groundingtool"))
             or hasattr(tool, "vertex_ai_search")
             or hasattr(tool, "data_store_id")
         ):
-            tool_type = "vertex_grounding_private"
+            if not is_error_tool_result(result):
+                tool_type = "vertex_grounding_private"
+                provider = "google"
+        # 8. Custom non-grounding tool registered in CostTracker
+        elif clean_name in reg.registered_tools:
+            if not is_error_tool_result(result):
+                tool_type = clean_name
+
+        # Deduplicate against server-side grounding_metadata already recorded in after_model_callback
+        if tool_type:
+            g_dedup_key = f"{turn_id}:{agent_name}:{tool_type}"
+            rem_cnt = int(self._server_grounded_turns.get(g_dedup_key, 0) or 0)
+            if rem_cnt > 0:
+                if rem_cnt <= 1:
+                    self._server_grounded_turns.pop(g_dedup_key, None)
+                else:
+                    self._server_grounded_turns[g_dedup_key] = rem_cnt - 1
+                tool_type = None
 
         if tool_type:
             cost = CostTracker.record_tool_call(
@@ -806,10 +1311,10 @@ class FinOpsCostPlugin(BasePlugin):
                 session_id=session_id,
                 tool_name=tool_type,
                 count=1,
-                task_name=tool_name,
+                task_name=str(tool_name),
                 custom_cost_usd=custom_cost_usd,
                 latency_ms=tool_latency_ms,
-                update_run_latency=False,
+                update_run_latency=True,
                 agent_name=agent_name,
                 provider=provider,
             )
@@ -818,7 +1323,7 @@ class FinOpsCostPlugin(BasePlugin):
 
                 current_span = trace.get_current_span()
                 if current_span and current_span.is_recording():
-                    current_span.set_attribute("gen_ai.finops.tool_name", tool_name)
+                    current_span.set_attribute("gen_ai.finops.tool_name", str(tool_name))
                     current_span.set_attribute("gen_ai.finops.tool_fee_usd", float(cost))
                     if tool_latency_ms is not None and tool_latency_ms > 0:
                         current_span.set_attribute("gen_ai.finops.tool_latency_ms", float(tool_latency_ms))
@@ -829,7 +1334,10 @@ class FinOpsCostPlugin(BasePlugin):
                 "vertex_grounding_private",
                 "google_search",
                 "google_maps_grounding",
+                "google_maps",
+                "vertex_grounding_maps",
                 "web_grounding",
+                "web_grounding_enterprise",
                 "enterprise_web_search",
                 "vertex_search",
                 "vertex_ai_search",
@@ -840,6 +1348,40 @@ class FinOpsCostPlugin(BasePlugin):
             print(msg, flush=True)
             logger.info(msg)
 
+            # Post-tool Budget Guard check
+            if cost > 0:
+                is_exceeded, reason, status = CostTracker.check_budget(
+                    run_id=turn_id, session_id=session_id, agent_name=agent_name
+                )
+                if is_exceeded:
+                    if self.on_budget_exceeded == "halt":
+                        CostTracker.record_task_status(
+                            session_id=session_id,
+                            run_id=turn_id,
+                            status="budget_exceeded",
+                            error=reason,
+                        )
+                        warn_msg = f"⚠️ [FinOps Budget Guard] {reason}"
+                        print(warn_msg, flush=True)
+                        logger.warning(warn_msg)
+                        raise BudgetExceededError(
+                            message=reason or "Budget limit exceeded after paid tool execution",
+                            current_cost_usd=status.get("current_cost_usd", 0.0),
+                            budget_limit_usd=status.get("budget_limit_usd", 0.0),
+                            scope=status.get("scope", "session"),
+                            session_id=session_id,
+                        )
+                    elif self.on_budget_exceeded == "downgrade" and self.fallback_model:
+                        self._record_downgrade(status.get("scope"), turn_id, session_id, agent_name)
+        elif tool_latency_ms is not None and tool_latency_ms > 0:
+            CostTracker.record_tool_latency(
+                run_id=turn_id,
+                session_id=session_id,
+                agent_name=agent_name,
+                tool_name=clean_name,
+                latency_ms=tool_latency_ms,
+            )
+
         return None
 
     async def after_run_callback(
@@ -847,39 +1389,21 @@ class FinOpsCostPlugin(BasePlugin):
     ) -> None:
         """Gathers cumulative FinOps summary and persists it into ADK session state."""
         turn_id, session_id = self._extract_ids(invocation_context)
-
-        # Flush any leftover partial streaming usage if a stream terminated without a final non-partial chunk
-        prefix = f"{turn_id}:"
-        for k in [k for k in self._last_partial_usage if k.startswith(prefix)]:
-            usage, model_version = self._last_partial_usage.pop(k)
-            start_ns = self._model_start_ns.pop(k, None)
-            ttft_ms = self._model_ttft_ms.pop(k, None)
-            flushed_lat = (
-                round(max(0.0, (time.perf_counter_ns() - int(start_ns)) / 1_000_000.0), 2)
-                if start_ns is not None
-                else None
-            )
-            agent_name = k[len(prefix) :] or "root_agent"
-            CostTracker.record_usage(
-                run_id=turn_id,
-                session_id=session_id,
-                model_name=model_version or self.default_model,
-                prompt_tokens=getattr(usage, "prompt_token_count", 0) or 0,
-                completion_tokens=getattr(usage, "candidates_token_count", 0) or 0,
-                latency_ms=flushed_lat,
-                ttft_ms=ttft_ms,
-                thoughts_tokens=getattr(usage, "thoughts_token_count", 0) or 0,
-                cached_tokens=getattr(usage, "cached_content_token_count", 0) or 0,
-                task_name=agent_name,
-                agent_name=agent_name,
-            )
+        self._flush_partial_usage(
+            turn_id=turn_id,
+            session_id=session_id,
+            fallback_agent_model=self._resolve_agent_configured_model(invocation_context),
+        )
+        self._clear_turn_ephemeral_state(turn_id)
 
         run_start_ns = self._run_start_ns.pop(turn_id, None)
         if run_start_ns is not None:
             turn_lat_ms = round(max(0.0, (time.perf_counter_ns() - int(run_start_ns)) / 1_000_000.0), 2)
             CostTracker.record_turn_latency(run_id=turn_id, session_id=session_id, latency_ms=turn_lat_ms)
 
-        # Auto-detect task status from session state if set by workflow nodes/critics
+        # Auto-detect task status from session state if set by workflow nodes/critics,
+        # without overwriting an explicit status (e.g. 'budget_exceeded' or 'error') already recorded on this turn!
+        existing_turn_status = CostTracker._active_runs.get(turn_id, {}).get("status", "pending")
         if hasattr(invocation_context, "session") and invocation_context.session:
             sess_state = getattr(invocation_context.session, "state", {}) or {}
             if sess_state.get("failed") or sess_state.get("is_failure"):
@@ -896,13 +1420,18 @@ class FinOpsCostPlugin(BasePlugin):
                     status=sess_state.get("status"),
                     error=sess_state.get("error_reason") or sess_state.get("error"),
                 )
-            else:
-                # If no status set yet, mark as success
+            elif existing_turn_status in ("pending", None, ""):
                 CostTracker.record_task_status(
                     session_id=session_id,
                     run_id=turn_id,
                     status="success",
                 )
+        elif existing_turn_status in ("pending", None, ""):
+            CostTracker.record_task_status(
+                session_id=session_id,
+                run_id=turn_id,
+                status="success",
+            )
 
         summary = CostTracker.get_summary(run_id=turn_id, session_id=session_id, pop=False)
         if summary:
@@ -1001,8 +1530,9 @@ class FinOpsCostPlugin(BasePlugin):
                         tags=tags if tags else None,
                         blocking=False,
                     )
-                self._exported_sessions.add(session_id)
-                self._exported_sessions.add((session_id, str(task_status or "success").lower()))
+                norm_st = str(task_status or "success").lower()
+                self._record_bounded_ts(self._exported_sessions, (session_id, turn_id, norm_st), True)
+                self._record_bounded_ts(self._exported_sessions, (session_id, None, norm_st), True)
 
     async def on_model_error_callback(
         self,
@@ -1011,8 +1541,14 @@ class FinOpsCostPlugin(BasePlugin):
         llm_request: LlmRequest,
         error: Exception,
     ) -> LlmResponse | None:
-        """Captures unhandled LLM model execution errors and marks the turn/session as error."""
+        """Captures unhandled LLM model execution errors, flushes streamed tokens, and marks the turn/session as error."""
         turn_id, session_id = self._extract_ids(callback_context)
+        req_model = getattr(llm_request, "model", None) if llm_request is not None else None
+        fallback_m = (
+            (req_model if isinstance(req_model, str) and req_model else None)
+            or self._resolve_agent_configured_model(callback_context)
+        )
+        self._flush_partial_usage(turn_id=turn_id, session_id=session_id, fallback_agent_model=fallback_m)
         err_status = "budget_exceeded" if isinstance(error, BudgetExceededError) else "error"
         err_msg = str(error) if isinstance(error, BudgetExceededError) else f"{type(error).__name__}: {error}"
         CostTracker.record_task_status(
@@ -1041,24 +1577,37 @@ class FinOpsCostPlugin(BasePlugin):
         turn_id, session_id = self._extract_ids(tool_context)
         agent_name = self._extract_agent_name(tool_context)
         tool_name = getattr(tool, "name", None) or getattr(tool, "__name__", "tool")
-        tool_latency_ms = self._pop_tool_latency_ms(turn_id, agent_name, tool_name, session_id=session_id)
+        clean_name = str(tool_name).strip().lower()
+        tool_latency_ms = self._pop_tool_elapsed_ms(turn_id, agent_name, str(tool_name), tool_context)
         billable_spec = extract_billable_spec(tool)
+        charged = False
         if billable_spec is not None and billable_spec.charge_on_error:
             computed_fee = billable_spec.compute_fee(tool_args=tool_args, result=error)
             if computed_fee > 0.0:
-                tool_type = (billable_spec.tool_name or tool_name).strip().lower()
+                tool_type = (billable_spec.tool_name or clean_name).strip().lower()
+                err_dedup_key = self._tool_timing_key(turn_id, agent_name, clean_name, tool_context)
+                self._record_bounded_ts(self._charged_error_tools, err_dedup_key, True)
                 CostTracker.record_tool_call(
                     run_id=turn_id,
                     session_id=session_id,
                     tool_name=tool_type,
                     count=1,
-                    task_name=tool_name,
+                    task_name=str(tool_name),
                     custom_cost_usd=computed_fee,
                     latency_ms=tool_latency_ms,
-                    update_run_latency=False,
+                    update_run_latency=True,
                     agent_name=agent_name,
                     provider=billable_spec.provider,
                 )
+                charged = True
+        if not charged and tool_latency_ms is not None and tool_latency_ms > 0:
+            CostTracker.record_tool_latency(
+                run_id=turn_id,
+                session_id=session_id,
+                agent_name=agent_name,
+                tool_name=clean_name,
+                latency_ms=tool_latency_ms,
+            )
         return None
 
     async def on_agent_error_callback(
@@ -1087,6 +1636,12 @@ class FinOpsCostPlugin(BasePlugin):
     ) -> None:
         """Automatically records wasted spend and flushes telemetry when an unhandled exception escapes the ADK Runner."""
         turn_id, session_id = self._extract_ids(invocation_context)
+        self._flush_partial_usage(
+            turn_id=turn_id,
+            session_id=session_id,
+            fallback_agent_model=self._resolve_agent_configured_model(invocation_context),
+        )
+        self._clear_turn_ephemeral_state(turn_id)
         run_start_ns = self._run_start_ns.pop(turn_id, None)
         if run_start_ns is not None:
             turn_lat_ms = round(max(0.0, (time.perf_counter_ns() - int(run_start_ns)) / 1_000_000.0), 2)
@@ -1143,8 +1698,10 @@ class FinOpsCostPlugin(BasePlugin):
                 tags=export_tags if export_tags else None,
                 blocking=blocking,
             )
-        self._exported_sessions.add(session_id)
-        self._exported_sessions.add((session_id, str(task_status or "success").lower()))
+        norm_st = str(task_status or "success").lower()
+        self._record_bounded_ts(self._exported_sessions, (session_id, run_id, norm_st), True)
+        if run_id is None:
+            self._record_bounded_ts(self._exported_sessions, (session_id, "", norm_st), True)
 
     def record_task_status(
         self,
@@ -1157,7 +1714,7 @@ class FinOpsCostPlugin(BasePlugin):
     ) -> dict[str, Any]:
         """Records task outcome (success vs failure) and updates efficiency metrics.
 
-        If `auto_export` is True and the session with this status was not already exported,
+        If `auto_export` is True and the session/turn with this status was not already exported,
         it automatically exports the record to all configured exporters (BigQuery, JSONL, CSV, OpenTelemetry).
 
         Args:
@@ -1178,8 +1735,8 @@ class FinOpsCostPlugin(BasePlugin):
         norm_status = str(status or "success").lower()
         should_export = export_to_bigquery if export_to_bigquery is not None else auto_export
         already_exported = (
-            (session_id, norm_status) in self._exported_sessions
-            or (norm_status == "success" and session_id in self._exported_sessions)
+            (session_id, run_id, norm_status) in self._exported_sessions
+            or (run_id is None and (session_id, None, norm_status) in self._exported_sessions)
         )
         if should_export and self.exporters and not already_exported:
             self.export_session(

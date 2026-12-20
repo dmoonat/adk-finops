@@ -16,13 +16,12 @@ permissions:
   contents: write
   id-token: write  # Passed through to release.yml for PyPI Trusted Publishing
 
-concurrency:
-  group: pypi-release-main
-  cancel-in-progress: false
-
 jobs:
   sync-rate-card:
     runs-on: ubuntu-latest
+    concurrency:
+      group: pypi-release-main
+      cancel-in-progress: false
     outputs:
       changed: ${{ steps.check_changes.outputs.changed }}
     steps:
@@ -44,7 +43,7 @@ jobs:
       - name: Run Google Cloud & Multi-Provider Pricing Extraction Framework
         env:
           GOOGLE_CLOUD_BILLING_API_KEY: ${{ secrets.GOOGLE_CLOUD_BILLING_API_KEY }}
-          INCLUDE_NEW_MODELS: ${{ github.event.inputs.include_new_models || 'true' }}
+          INCLUDE_NEW_MODELS: ${{ github.event.inputs.include_new_models != 'false' && inputs.include_new_models != false && 'true' || 'false' }}
         run: |
           EXTRA_FLAGS=""
           if [ "$INCLUDE_NEW_MODELS" = "true" ]; then
@@ -71,6 +70,8 @@ jobs:
     needs: sync-rate-card
     if: needs.sync-rate-card.outputs.changed == 'true'
     uses: ./.github/workflows/release.yml
+    with:
+      checkout_ref: main
     secrets: inherit
 
 

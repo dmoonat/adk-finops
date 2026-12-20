@@ -24,10 +24,12 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
+import math
 import os
 import threading
 import time
 from collections.abc import Generator
+from pathlib import Path
 from typing import Any, ClassVar
 
 from .rate_card import ModelRate, RateCardRegistry
@@ -60,6 +62,7 @@ class _TrackedLLMCall:
         self.prompt_tokens: int = 0
         self.completion_tokens: int = 0
         self.cached_tokens: int = 0
+        self.cache_creation_tokens: int = 0
         self.thoughts_tokens: int = 0
         self._usage_set: bool = False
         self.record: dict[str, Any] = {}
@@ -78,15 +81,34 @@ class _TrackedLLMCall:
         cached_tokens: int = 0,
         thoughts_tokens: int = 0,
         model_name: str | None = None,
+        cache_creation_tokens: int = 0,
     ) -> None:
         """Explicitly sets token counts for this LLM call."""
-        self.prompt_tokens = int(prompt_tokens or 0)
-        self.completion_tokens = int(completion_tokens or 0)
-        self.cached_tokens = int(cached_tokens or 0)
-        self.thoughts_tokens = int(thoughts_tokens or 0)
+        self.prompt_tokens = max(0, int(prompt_tokens or 0))
+        self.completion_tokens = max(0, int(completion_tokens or 0))
+        self.cached_tokens = max(0, int(cached_tokens or 0))
+        self.cache_creation_tokens = max(0, int(cache_creation_tokens or 0))
+        self.thoughts_tokens = max(0, int(thoughts_tokens or 0))
         if model_name:
             self.model_name = model_name
         self._usage_set = True
+
+    # Alias matching README standalone examples (`call.record_usage(...)`)
+    record_usage = set_usage
+
+    def __enter__(self) -> _TrackedLLMCall:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self._finalize()
+        return False
+
+    async def __aenter__(self) -> _TrackedLLMCall:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self._finalize()
+        return False
 
     def set_response(self, response: Any) -> None:
         """Extracts token usage metadata from a Gemini, OpenAI, Anthropic, or dict response."""
@@ -105,40 +127,104 @@ class _TrackedLLMCall:
 
         usage = getattr(response, "usage_metadata", None) or getattr(response, "usage", None)
         if usage is None and isinstance(response, dict):
-            usage = response.get("usage_metadata") or response.get("usage") or response
+            nested = response.get("usage_metadata") or response.get("usage")
+            if nested is not None:
+                usage = nested
+            elif any(
+                k in response
+                for k in (
+                    "prompt_token_count",
+                    "prompt_tokens",
+                    "input_tokens",
+                    "candidates_token_count",
+                    "completion_tokens",
+                    "output_tokens",
+                )
+            ):
+                usage = response
 
-        if usage is not None:
-            if isinstance(usage, dict):
-                p_tok = usage.get("prompt_token_count", usage.get("prompt_tokens", usage.get("input_tokens", 0)))
-                c_tok = usage.get("candidates_token_count", usage.get("completion_tokens", usage.get("output_tokens", 0)))
-                th_tok = usage.get("thoughts_token_count", usage.get("thoughts_tokens", usage.get("reasoning_tokens", 0)))
-                ca_tok = usage.get("cached_content_token_count", usage.get("cached_tokens", usage.get("cache_read_input_tokens", 0)))
-            else:
-                p_tok = (
-                    getattr(usage, "prompt_token_count", None)
-                    or getattr(usage, "prompt_tokens", None)
-                    or getattr(usage, "input_tokens", 0)
-                )
-                c_tok = (
-                    getattr(usage, "candidates_token_count", None)
-                    or getattr(usage, "completion_tokens", None)
-                    or getattr(usage, "output_tokens", 0)
-                )
-                th_tok = (
-                    getattr(usage, "thoughts_token_count", None)
-                    or getattr(usage, "thoughts_tokens", None)
-                    or getattr(usage, "reasoning_tokens", 0)
-                )
-                ca_tok = (
-                    getattr(usage, "cached_content_token_count", None)
-                    or getattr(usage, "cached_tokens", None)
-                    or getattr(usage, "cache_read_input_tokens", 0)
-                )
-            self.prompt_tokens = int(p_tok or 0)
-            self.completion_tokens = int(c_tok or 0)
-            self.thoughts_tokens = int(th_tok or 0)
-            self.cached_tokens = int(ca_tok or 0)
-            self._usage_set = True
+        if usage is None:
+            return
+
+        def _get_val(obj: Any, *keys: str) -> int | None:
+            for k in keys:
+                val = obj.get(k) if isinstance(obj, dict) else getattr(obj, k, None)
+                if val is not None:
+                    try:
+                        return max(0, int(val))
+                    except (TypeError, ValueError):
+                        pass
+            return None
+
+        def _get_sub(obj: Any, *keys: str) -> Any:
+            for k in keys:
+                sub = obj.get(k) if isinstance(obj, dict) else getattr(obj, k, None)
+                if sub is not None:
+                    return sub
+            return None
+
+        has_gemini_prompt = _get_val(usage, "prompt_token_count") is not None
+        has_openai_prompt = _get_val(usage, "prompt_tokens") is not None
+        has_anthropic_input = _get_val(usage, "input_tokens") is not None
+        has_gemini_cand = _get_val(usage, "candidates_token_count") is not None
+        has_gemini_thoughts = _get_val(usage, "thoughts_token_count", "thoughts_tokens") is not None
+
+        if not (
+            has_gemini_prompt
+            or has_openai_prompt
+            or has_anthropic_input
+            or has_gemini_cand
+            or _get_val(usage, "completion_tokens", "output_tokens") is not None
+        ):
+            return
+
+        prompt_details = _get_sub(usage, "prompt_tokens_details", "input_tokens_details")
+        comp_details = _get_sub(usage, "completion_tokens_details", "output_tokens_details")
+
+        p_tok = _get_val(usage, "prompt_token_count", "prompt_tokens", "input_tokens") or 0
+        c_tok = _get_val(usage, "candidates_token_count", "completion_tokens", "output_tokens") or 0
+
+        nested_reasoning = _get_val(comp_details, "reasoning_tokens") if comp_details is not None else None
+        th_tok = (
+            _get_val(usage, "thoughts_token_count", "thoughts_tokens", "reasoning_tokens")
+            if _get_val(usage, "thoughts_token_count", "thoughts_tokens", "reasoning_tokens") is not None
+            else (nested_reasoning or 0)
+        )
+
+        nested_cached = _get_val(prompt_details, "cached_tokens") if prompt_details is not None else None
+        ca_tok = (
+            _get_val(usage, "cached_content_token_count", "cached_tokens", "cache_read_input_tokens")
+            if _get_val(usage, "cached_content_token_count", "cached_tokens", "cache_read_input_tokens") is not None
+            else (nested_cached or 0)
+        )
+        cache_create_tok = _get_val(usage, "cache_creation_input_tokens") or 0
+
+        # Normalize Anthropic input_tokens (which reports ONLY uncached input tokens, excluding
+        # cache_read_input_tokens and cache_creation_input_tokens) into total prompt_tokens.
+        is_anthropic_style = (
+            not has_gemini_prompt
+            and not has_openai_prompt
+            and has_anthropic_input
+            and (
+                _get_val(usage, "cache_read_input_tokens") is not None
+                or _get_val(usage, "cache_creation_input_tokens") is not None
+                or "claude" in (self.model_name or "").lower()
+            )
+        )
+        if is_anthropic_style:
+            p_tok = p_tok + ca_tok + cache_create_tok
+
+        # Normalize OpenAI completion_tokens / output_tokens, which ALREADY include reasoning_tokens
+        # (unlike Gemini's candidates_token_count which excludes thoughts_token_count).
+        if not has_gemini_cand and not has_gemini_thoughts and th_tok > 0 and c_tok >= th_tok:
+            c_tok = c_tok - th_tok
+
+        self.prompt_tokens = p_tok
+        self.completion_tokens = c_tok
+        self.thoughts_tokens = th_tok
+        self.cached_tokens = ca_tok
+        self.cache_creation_tokens = cache_create_tok
+        self._usage_set = True
 
     def _finalize(self) -> dict[str, Any]:
         self.latency_ms = round(max(0.0, (time.perf_counter_ns() - self._start_ns) / 1_000_000.0), 2)
@@ -150,6 +236,7 @@ class _TrackedLLMCall:
                 prompt_tokens=self.prompt_tokens,
                 completion_tokens=self.completion_tokens,
                 cached_tokens=self.cached_tokens,
+                cache_creation_tokens=self.cache_creation_tokens,
                 thoughts_tokens=self.thoughts_tokens,
                 latency_ms=self.latency_ms,
                 ttft_ms=self.ttft_ms,
@@ -190,6 +277,20 @@ class _TrackedToolCall:
     def set_custom_cost(self, custom_cost_usd: float) -> None:
         """Overrides the custom USD fee for this tool invocation."""
         self.custom_cost_usd = float(custom_cost_usd)
+
+    def __enter__(self) -> _TrackedToolCall:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self._finalize()
+        return False
+
+    async def __aenter__(self) -> _TrackedToolCall:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self._finalize()
+        return False
 
     def _finalize(self) -> float:
         self.latency_ms = round(max(0.0, (time.perf_counter_ns() - self._start_ns) / 1_000_000.0), 2)
@@ -283,8 +384,13 @@ class CostTracker:
                 sess_root = cls._active_runs[session_id].get("root_agent_name")
             if agent_name and agent_name in cls._agent_hierarchy:
                 info = cls._agent_hierarchy[agent_name]
-                root = info.get("root_agent_name") or sess_root or agent_name
+                # Prefer the active session's explicit root_agent_name over global defaults
+                # so shared sub-agent names across distinct workflows don't cross-contaminate.
+                reg_root = info.get("root_agent_name")
+                root = sess_root or reg_root or agent_name
                 parent = info.get("parent_agent_name")
+                if sess_root and reg_root and sess_root != reg_root and parent == reg_root:
+                    parent = sess_root
                 if parent is None and root and agent_name != root:
                     parent = root
                 return parent, root
@@ -433,6 +539,8 @@ class CostTracker:
             cls._global_budget.clear()
             cls._task_history.clear()
             cls._agent_hierarchy.clear()
+            cls._enabled = True
+            cls._optimization_advisor_enabled = True
 
     @classmethod
     def reset_budgets(cls) -> None:
@@ -564,8 +672,13 @@ class CostTracker:
 
         # Under budget
         utilization = 0.0
+        eff_limit: float | None = session_limit if session_limit is not None else turn_limit
+        eff_curr_cost: float = sess_cost if (session_limit is not None or run_id is None) else turn_cost
         if agent_name and agent_name in agent_limits and agent_limits[agent_name] > 0:
             utilization = round((agent_cost / agent_limits[agent_name]) * 100, 1)
+            if eff_limit is None:
+                eff_limit = agent_limits[agent_name]
+                eff_curr_cost = agent_cost
         elif session_limit and session_limit > 0:
             utilization = round((sess_cost / session_limit) * 100, 1)
         elif turn_limit and turn_limit > 0:
@@ -574,8 +687,8 @@ class CostTracker:
         status = {
             "exceeded": False,
             "scope": None,
-            "current_cost_usd": sess_cost if session_limit else turn_cost,
-            "budget_limit_usd": session_limit or turn_limit,
+            "current_cost_usd": eff_curr_cost,
+            "budget_limit_usd": eff_limit,
             "utilization_pct": utilization,
         }
         return False, None, status
@@ -618,6 +731,10 @@ class CostTracker:
         )
 
         with cls._lock:
+            now_ns = time.perf_counter_ns()
+            for tid in (run_id, session_id):
+                if tid and tid in cls._active_runs:
+                    cls._active_runs[tid]["_preflight_ts_ns"] = now_ns
             sess_cost = 0.0
             agent_cost = 0.0
             if session_id and session_id in cls._active_runs:
@@ -736,8 +853,15 @@ class CostTracker:
             return True, reason, status
 
         utilization = 0.0
+        eff_limit: float | None = session_limit if session_limit is not None else turn_limit
+        eff_curr: float = sess_cost if (session_limit is not None or run_id is None) else turn_cost
+        eff_proj: float = projected_sess_cost if (session_limit is not None or run_id is None) else projected_turn_cost
         if agent_name and agent_name in agent_limits and agent_limits[agent_name] > 0:
             utilization = round((projected_agent_cost / agent_limits[agent_name]) * 100, 1)
+            if eff_limit is None:
+                eff_limit = agent_limits[agent_name]
+                eff_curr = agent_cost
+                eff_proj = projected_agent_cost
         elif session_limit and session_limit > 0:
             utilization = round((projected_sess_cost / session_limit) * 100, 1)
         elif turn_limit and turn_limit > 0:
@@ -747,16 +871,11 @@ class CostTracker:
             **base_meta,
             "exceeded": False,
             "scope": None,
-            "current_cost_usd": sess_cost if session_limit else turn_cost,
-            "projected_cost_usd": projected_sess_cost if session_limit else projected_turn_cost,
-            "budget_limit_usd": session_limit or turn_limit,
+            "current_cost_usd": eff_curr,
+            "projected_cost_usd": eff_proj,
+            "budget_limit_usd": eff_limit,
             "utilization_pct": utilization,
         }
-        now_ns = time.perf_counter_ns()
-        with cls._lock:
-            for tid in (run_id, session_id):
-                if tid and tid in cls._active_runs:
-                    cls._active_runs[tid]["_preflight_ts_ns"] = now_ns
         return False, None, status
 
     @classmethod
@@ -963,7 +1082,7 @@ class CostTracker:
         eff_agent_key = (agent_name or run.get("root_agent_name") or "root_agent").strip()
         tool_bd = run.get("breakdown_by_tool", {})
         t_item = tool_bd.get(eff_agent_key, {}).get(eff_tool)
-        if isinstance(t_item, dict):
+        if isinstance(t_item, dict) and (update_run_total or "latency_ms" not in t_item):
             t_item["latency_ms"] = round(t_item.get("latency_ms", 0.0) + eff_lat, 2)
             t_item["avg_latency_ms"] = round(
                 t_item["latency_ms"] / max(1, int(t_item.get("calls", 1))), 2
@@ -979,7 +1098,7 @@ class CostTracker:
                     )
                 a_tools = a.get("tools", {})
                 at_item = a_tools.get(eff_tool)
-                if isinstance(at_item, dict):
+                if isinstance(at_item, dict) and (update_run_total or "latency_ms" not in at_item):
                     at_item["latency_ms"] = round(at_item.get("latency_ms", 0.0) + eff_lat, 2)
                     at_item["avg_latency_ms"] = round(
                         at_item["latency_ms"] / max(1, int(at_item.get("calls", 1))), 2
@@ -1066,7 +1185,6 @@ class CostTracker:
             return eff_lat
 
     @classmethod
-    @contextlib.contextmanager
     def track_llm_call(
         cls,
         run_id: str | None = None,
@@ -1074,9 +1192,9 @@ class CostTracker:
         session_id: str | None = None,
         agent_name: str | None = None,
         task_name: str | None = None,
-    ) -> Generator[_TrackedLLMCall, None, None]:
-        """Context manager to auto-measure LLM latency, streaming TTFT, and token throughput in standalone Python."""
-        call_ctx = _TrackedLLMCall(
+    ) -> _TrackedLLMCall:
+        """Sync/async context manager to auto-measure LLM latency, streaming TTFT, and token throughput."""
+        return _TrackedLLMCall(
             tracker_cls=cls,
             run_id=run_id,
             model_name=model_name,
@@ -1084,13 +1202,8 @@ class CostTracker:
             agent_name=agent_name,
             task_name=task_name,
         )
-        try:
-            yield call_ctx
-        finally:
-            call_ctx._finalize()
 
     @classmethod
-    @contextlib.contextmanager
     def track_tool_call(
         cls,
         run_id: str | None,
@@ -1101,9 +1214,9 @@ class CostTracker:
         session_id: str | None = None,
         agent_name: str | None = None,
         provider: str | None = None,
-    ) -> Generator[_TrackedToolCall, None, None]:
-        """Context manager to auto-measure tool execution latency and fee in standalone Python."""
-        tool_ctx = _TrackedToolCall(
+    ) -> _TrackedToolCall:
+        """Sync/async context manager to auto-measure tool execution latency and fee."""
+        return _TrackedToolCall(
             tracker_cls=cls,
             run_id=run_id,
             tool_name=tool_name,
@@ -1114,10 +1227,6 @@ class CostTracker:
             agent_name=agent_name,
             provider=provider,
         )
-        try:
-            yield tool_ctx
-        finally:
-            tool_ctx._finalize()
 
     @classmethod
     def calculate_call_cost(
@@ -1126,6 +1235,7 @@ class CostTracker:
         prompt_tokens: int,
         completion_tokens: int,
         cached_tokens: int = 0,
+        cache_creation_tokens: int = 0,
     ) -> float:
         """Calculates exact call cost in USD given token counts and applicable tier rules."""
         net_cost, _, _ = cls.calculate_call_cost_and_savings(
@@ -1133,6 +1243,7 @@ class CostTracker:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
+            cache_creation_tokens=cache_creation_tokens,
         )
         return net_cost
 
@@ -1143,23 +1254,29 @@ class CostTracker:
         prompt_tokens: int,
         completion_tokens: int,
         cached_tokens: int = 0,
+        cache_creation_tokens: int = 0,
     ) -> tuple[float, float, float]:
         """Calculates (net_cost_usd, gross_cost_usd, savings_usd).
 
         gross_cost_usd is the cost if cached_tokens were billed at the regular input rate.
         savings_usd is (gross_cost_usd - net_cost_usd).
         """
+        prompt_tokens = max(0, int(prompt_tokens or 0))
+        completion_tokens = max(0, int(completion_tokens or 0))
+        cached_tokens = max(0, int(cached_tokens or 0))
+        cache_creation_tokens = max(0, int(cache_creation_tokens or 0))
+
         card = cls._registry.resolve_model(model_name)
         discount_mult = cls._registry.get_effective_discount(card.provider)
 
-        non_cached_prompt = max(0, prompt_tokens - cached_tokens)
+        non_cached_prompt = max(0, prompt_tokens - cached_tokens - cache_creation_tokens)
 
-        # Evaluate > 200k context tier if supported (or legacy > 128k tier if only _gt_128k is set)
+        # Evaluate > 200k context tier if supported, else > 128k tier if supported, else base tier
         if prompt_tokens > 200_000 and card.input_per_1m_gt_200k is not None:
             input_rate = card.input_per_1m_gt_200k
             output_rate = card.output_per_1m_gt_200k if card.output_per_1m_gt_200k is not None else card.output_per_1m
             cached_rate = card.cached_input_per_1m_gt_200k if card.cached_input_per_1m_gt_200k is not None else card.cached_input_per_1m
-        elif prompt_tokens > 128_000 and card.input_per_1m_gt_128k is not None and card.input_per_1m_gt_200k is None:
+        elif prompt_tokens > 128_000 and card.input_per_1m_gt_128k is not None:
             input_rate = card.input_per_1m_gt_128k
             output_rate = card.output_per_1m_gt_128k if card.output_per_1m_gt_128k is not None else card.output_per_1m
             cached_rate = card.cached_input_per_1m_gt_128k if card.cached_input_per_1m_gt_128k is not None else card.cached_input_per_1m
@@ -1168,26 +1285,36 @@ class CostTracker:
             output_rate = card.output_per_1m
             cached_rate = card.cached_input_per_1m
 
+        cache_write_rate = (
+            card.cache_creation_per_1m
+            if card.cache_creation_per_1m is not None
+            else (input_rate * 1.25)
+        )
+
         cost_prompt = (non_cached_prompt / 1_000_000.0) * input_rate * discount_mult
         cost_cached = (cached_tokens / 1_000_000.0) * cached_rate * discount_mult
+        cost_cache_create = (cache_creation_tokens / 1_000_000.0) * cache_write_rate * discount_mult
         cost_output = (completion_tokens / 1_000_000.0) * output_rate * discount_mult
 
-        net_cost = round(cost_prompt + cost_cached + cost_output, 7)
+        net_cost = round(cost_prompt + cost_cached + cost_cache_create + cost_output, 7)
 
-        # Gross cost: prompt tokens charged at standard input_rate
-        gross_prompt = (prompt_tokens / 1_000_000.0) * input_rate * discount_mult
+        # Gross cost: prompt tokens charged at standard input_rate (or cache_write_rate for cache creation)
+        gross_prompt = (
+            ((prompt_tokens - cache_creation_tokens) / 1_000_000.0) * input_rate * discount_mult
+            + cost_cache_create
+        )
         gross_cost = round(gross_prompt + cost_output, 7)
         savings = max(0.0, round(gross_cost - net_cost, 7))
 
         return net_cost, gross_cost, savings
 
     @classmethod
-    def _create_empty_run(cls, run_id: str) -> dict[str, Any]:
-        while len(cls._active_runs) >= cls.MAX_ACTIVE_SESSIONS and run_id not in cls._active_runs:
-            oldest_key = next(iter(cls._active_runs))
-            cls._active_runs.pop(oldest_key, None)
+    def _make_empty_run_dict(cls, run_id: str, scope: str = "session", session_id: str | None = None) -> dict[str, Any]:
+        """Constructs an empty run dictionary without mutating `_active_runs`."""
         return {
             "run_id": run_id,
+            "scope": scope,
+            "session_id": session_id or run_id,
             "status": "pending",
             "is_failure": False,
             "error": None,
@@ -1197,6 +1324,7 @@ class CostTracker:
             "completion_tokens": 0,
             "thoughts_tokens": 0,
             "cached_tokens": 0,
+            "cache_creation_tokens": 0,
             "total_tokens": 0,
             "llm_cost_usd": 0.0,
             "tool_cost_usd": 0.0,
@@ -1223,6 +1351,30 @@ class CostTracker:
         }
 
     @classmethod
+    def _evict_active_runs_if_needed(cls, incoming_id: str) -> None:
+        """Evicts oldest ephemeral turn runs first before evicting oldest inactive sessions."""
+        if incoming_id in cls._active_runs:
+            return
+        while len(cls._active_runs) >= cls.MAX_ACTIVE_SESSIONS:
+            turn_key = next(
+                (k for k, v in cls._active_runs.items() if v.get("scope") == "turn"),
+                None,
+            )
+            victim = turn_key if turn_key is not None else next(iter(cls._active_runs))
+            cls._active_runs.pop(victim, None)
+
+    @classmethod
+    def _touch_active_run(cls, run_id: str) -> None:
+        """Refreshes insertion order so active sessions stay at the MRU end of `_active_runs`."""
+        if run_id in cls._active_runs:
+            cls._active_runs[run_id] = cls._active_runs.pop(run_id)
+
+    @classmethod
+    def _create_empty_run(cls, run_id: str, scope: str = "session", session_id: str | None = None) -> dict[str, Any]:
+        cls._evict_active_runs_if_needed(run_id)
+        return cls._make_empty_run_dict(run_id, scope=scope, session_id=session_id)
+
+    @classmethod
     def _apply_usage_to_run(
         cls,
         run: dict[str, Any],
@@ -1237,12 +1389,14 @@ class CostTracker:
         savings: float,
         task_name: str | None,
         agent_name: str | None = None,
+        cache_creation_tokens: int = 0,
     ) -> None:
         run["total_calls"] += 1
         run["prompt_tokens"] += prompt_tokens
         run["completion_tokens"] += completion_tokens
         run["thoughts_tokens"] = run.get("thoughts_tokens", 0) + thoughts_tokens
         run["cached_tokens"] += cached_tokens
+        run["cache_creation_tokens"] = run.get("cache_creation_tokens", 0) + cache_creation_tokens
         run["total_tokens"] += total_tokens
         run["llm_cost_usd"] = round(run["llm_cost_usd"] + call_cost, 7)
         run["total_cost_usd"] = round(run["total_cost_usd"] + call_cost, 7)
@@ -1260,6 +1414,9 @@ class CostTracker:
                 "completion_tokens": 0,
                 "thoughts_tokens": 0,
                 "cached_tokens": 0,
+                "cache_creation_tokens": 0,
+                "total_tokens": 0,
+                "llm_cost_usd": 0.0,
                 "total_cost_usd": 0.0,
                 "gross_cost_usd": 0.0,
                 "savings_usd": 0.0,
@@ -1271,6 +1428,9 @@ class CostTracker:
         m["completion_tokens"] += completion_tokens
         m["thoughts_tokens"] = m.get("thoughts_tokens", 0) + thoughts_tokens
         m["cached_tokens"] += cached_tokens
+        m["cache_creation_tokens"] = m.get("cache_creation_tokens", 0) + cache_creation_tokens
+        m["total_tokens"] = m.get("total_tokens", 0) + total_tokens
+        m["llm_cost_usd"] = round(m.get("llm_cost_usd", 0.0) + call_cost, 7)
         m["total_cost_usd"] = round(m["total_cost_usd"] + call_cost, 7)
         m["gross_cost_usd"] = round(m.get("gross_cost_usd", 0.0) + gross_cost, 7)
         m["savings_usd"] = round(m.get("savings_usd", 0.0) + savings, 7)
@@ -1279,11 +1439,12 @@ class CostTracker:
 
         # Agent breakdown
         if agent_name:
+            eff_sess_id = run.get("session_id") or run.get("run_id")
             if not run.get("root_agent_name"):
-                _, inferred_root = cls.get_agent_hierarchy(agent_name, session_id=run.get("run_id"))
+                _, inferred_root = cls.get_agent_hierarchy(agent_name, session_id=eff_sess_id)
                 run["root_agent_name"] = inferred_root or agent_name
             eff_root = run.get("root_agent_name") or agent_name
-            parent_from_reg, _ = cls.get_agent_hierarchy(agent_name, session_id=run.get("run_id"))
+            parent_from_reg, _ = cls.get_agent_hierarchy(agent_name, session_id=eff_sess_id)
             eff_parent = None if agent_name == eff_root else (parent_from_reg or eff_root)
 
             a = run["breakdown_by_agent"].setdefault(
@@ -1294,6 +1455,7 @@ class CostTracker:
                     "completion_tokens": 0,
                     "thoughts_tokens": 0,
                     "cached_tokens": 0,
+                    "cache_creation_tokens": 0,
                     "total_tokens": 0,
                     "llm_cost_usd": 0.0,
                     "tool_cost_usd": 0.0,
@@ -1303,6 +1465,7 @@ class CostTracker:
                     "savings_pct": 0.0,
                     "models": [],
                     "model_name": None,
+                    "breakdown_by_model": {},
                     "tools": {},
                     "breakdown_by_tool": {},
                     "root_agent_name": eff_root,
@@ -1319,10 +1482,37 @@ class CostTracker:
             if model_name not in a["models"]:
                 a["models"].append(model_name)
             a["model_name"] = a["models"][0] if len(a["models"]) == 1 else ", ".join(a["models"])
+            am = a.setdefault("breakdown_by_model", {}).setdefault(
+                model_name,
+                {
+                    "calls": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "thoughts_tokens": 0,
+                    "cached_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "total_tokens": 0,
+                    "llm_cost_usd": 0.0,
+                    "gross_cost_usd": 0.0,
+                    "savings_usd": 0.0,
+                },
+            )
+            am["calls"] += 1
+            am["prompt_tokens"] += prompt_tokens
+            am["completion_tokens"] += completion_tokens
+            am["thoughts_tokens"] += thoughts_tokens
+            am["cached_tokens"] += cached_tokens
+            am["cache_creation_tokens"] = am.get("cache_creation_tokens", 0) + cache_creation_tokens
+            am["total_tokens"] += total_tokens
+            am["llm_cost_usd"] = round(am["llm_cost_usd"] + call_cost, 7)
+            am["gross_cost_usd"] = round(am["gross_cost_usd"] + gross_cost, 7)
+            am["savings_usd"] = round(am["savings_usd"] + savings, 7)
+
             a["prompt_tokens"] += prompt_tokens
             a["completion_tokens"] += completion_tokens
             a["thoughts_tokens"] = a.get("thoughts_tokens", 0) + thoughts_tokens
             a["cached_tokens"] += cached_tokens
+            a["cache_creation_tokens"] = a.get("cache_creation_tokens", 0) + cache_creation_tokens
             a["total_tokens"] += total_tokens
             a["llm_cost_usd"] = round(a["llm_cost_usd"] + call_cost, 7)
             a["total_cost_usd"] = round(a["total_cost_usd"] + call_cost, 7)
@@ -1356,6 +1546,8 @@ class CostTracker:
         run["tool_cost_usd"] = round(run["tool_cost_usd"] + total_tool_fee, 7)
         run["total_cost_usd"] = round(run["total_cost_usd"] + total_tool_fee, 7)
         run["gross_cost_usd"] = round(run.get("gross_cost_usd", 0.0) + total_tool_fee, 7)
+        if run["gross_cost_usd"] > 0:
+            run["savings_pct"] = round((run.get("savings_usd", 0.0) / run["gross_cost_usd"]) * 100, 1)
 
         eff_tool = (task_name or tool_name or "tool").strip()
         eff_agent_key = (agent_name or run.get("root_agent_name") or "root_agent").strip()
@@ -1370,11 +1562,12 @@ class CostTracker:
         t_item["total_cost_usd"] = round(t_item["total_cost_usd"] + total_tool_fee, 7)
 
         if agent_name:
+            eff_sess_id = run.get("session_id") or run.get("run_id")
             if not run.get("root_agent_name"):
-                _, inferred_root = cls.get_agent_hierarchy(agent_name, session_id=run.get("run_id"))
+                _, inferred_root = cls.get_agent_hierarchy(agent_name, session_id=eff_sess_id)
                 run["root_agent_name"] = inferred_root or agent_name
             eff_root = run.get("root_agent_name") or agent_name
-            parent_from_reg, _ = cls.get_agent_hierarchy(agent_name, session_id=run.get("run_id"))
+            parent_from_reg, _ = cls.get_agent_hierarchy(agent_name, session_id=eff_sess_id)
             eff_parent = None if agent_name == eff_root else (parent_from_reg or eff_root)
 
             a = run["breakdown_by_agent"].setdefault(
@@ -1406,6 +1599,8 @@ class CostTracker:
             a["tool_cost_usd"] = round(a["tool_cost_usd"] + total_tool_fee, 7)
             a["total_cost_usd"] = round(a["total_cost_usd"] + total_tool_fee, 7)
             a["gross_cost_usd"] = round(a.get("gross_cost_usd", 0.0) + total_tool_fee, 7)
+            if a["gross_cost_usd"] > 0:
+                a["savings_pct"] = round((a.get("savings_usd", 0.0) / a["gross_cost_usd"]) * 100, 1)
             a_tools = a.setdefault("tools", {})
             at_item = a_tools.setdefault(eff_tool, {"calls": 0, "total_cost_usd": 0.0})
             at_item["calls"] += count
@@ -1443,14 +1638,21 @@ class CostTracker:
         if not cls._enabled:
             return
 
+        is_dual = bool(session_id and session_id != turn_id)
         with cls._lock:
-            turn_run = cls._create_empty_run(turn_id)
+            turn_run = cls._create_empty_run(
+                turn_id,
+                scope="turn" if is_dual else "session",
+                session_id=session_id or turn_id,
+            )
             if root_agent_name:
                 turn_run["root_agent_name"] = root_agent_name
             cls._active_runs[turn_id] = turn_run
-            if session_id and session_id != turn_id:
+            if is_dual and session_id:
                 if session_id not in cls._active_runs:
-                    cls._active_runs[session_id] = cls._create_empty_run(session_id)
+                    cls._active_runs[session_id] = cls._create_empty_run(session_id, scope="session", session_id=session_id)
+                else:
+                    cls._touch_active_run(session_id)
                 if root_agent_name and not cls._active_runs[session_id].get("root_agent_name"):
                     cls._active_runs[session_id]["root_agent_name"] = root_agent_name
 
@@ -1468,12 +1670,19 @@ class CostTracker:
         task_name: str | None = None,
         session_id: str | None = None,
         agent_name: str | None = None,
+        cache_creation_tokens: int = 0,
     ) -> dict[str, Any]:
         """Records a single LLM invocation. Thread-safe and fast-bypassed when disabled.
         If both run_id (turn) and session_id (session) are provided, records to both.
         """
         if not cls._enabled:
             return {}
+
+        prompt_tokens = max(0, int(prompt_tokens or 0))
+        completion_tokens = max(0, int(completion_tokens or 0))
+        cached_tokens = max(0, int(cached_tokens or 0))
+        thoughts_tokens = max(0, int(thoughts_tokens or 0))
+        cache_creation_tokens = max(0, int(cache_creation_tokens or 0))
 
         total_output_tokens = completion_tokens + thoughts_tokens
         card = cls._registry.resolve_model(model_name)
@@ -1483,13 +1692,36 @@ class CostTracker:
             prompt_tokens=prompt_tokens,
             completion_tokens=total_output_tokens,
             cached_tokens=cached_tokens,
+            cache_creation_tokens=cache_creation_tokens,
         )
         total_tokens = prompt_tokens + total_output_tokens
-        effective_id = run_id or "default_session"
+        effective_id = run_id or session_id or "default_session"
+        is_dual = bool(session_id and session_id != effective_id)
 
         with cls._lock:
             if effective_id not in cls._active_runs:
-                cls._active_runs[effective_id] = cls._create_empty_run(effective_id)
+                cls._active_runs[effective_id] = cls._create_empty_run(
+                    effective_id,
+                    scope="turn" if is_dual else "session",
+                    session_id=session_id or effective_id,
+                )
+            if is_dual and session_id:
+                if session_id not in cls._active_runs:
+                    cls._active_runs[session_id] = cls._create_empty_run(session_id, scope="session", session_id=session_id)
+                else:
+                    cls._touch_active_run(session_id)
+
+            eff_lat_ms: float | None = latency_ms
+            pf_turn_ns = cls._active_runs[effective_id].pop("_preflight_ts_ns", None)
+            pf_sess_ns = (
+                cls._active_runs[session_id].pop("_preflight_ts_ns", None)
+                if (is_dual and session_id)
+                else None
+            )
+            pf_ns = pf_turn_ns if pf_turn_ns is not None else pf_sess_ns
+            if eff_lat_ms is None and pf_ns is not None:
+                eff_lat_ms = round(max(0.0, (time.perf_counter_ns() - int(pf_ns)) / 1_000_000.0), 2)
+
             cls._apply_usage_to_run(
                 cls._active_runs[effective_id],
                 model_name=model_name,
@@ -1503,14 +1735,10 @@ class CostTracker:
                 savings=savings,
                 task_name=task_name,
                 agent_name=agent_name,
+                cache_creation_tokens=cache_creation_tokens,
             )
             if model_name in cls._active_runs[effective_id].get("breakdown_by_model", {}):
                 cls._active_runs[effective_id]["breakdown_by_model"][model_name]["is_fallback_rate"] = is_fallback_rate
-
-            eff_lat_ms: float | None = latency_ms
-            preflight_ns = cls._active_runs[effective_id].pop("_preflight_ts_ns", None)
-            if eff_lat_ms is None and preflight_ns is not None:
-                eff_lat_ms = round(max(0.0, (time.perf_counter_ns() - int(preflight_ns)) / 1_000_000.0), 2)
 
             cls._apply_llm_latency_to_run(
                 cls._active_runs[effective_id],
@@ -1523,9 +1751,7 @@ class CostTracker:
                 agent_name=agent_name,
             )
 
-            if session_id and session_id != effective_id:
-                if session_id not in cls._active_runs:
-                    cls._active_runs[session_id] = cls._create_empty_run(session_id)
+            if is_dual and session_id:
                 cls._apply_usage_to_run(
                     cls._active_runs[session_id],
                     model_name=model_name,
@@ -1539,13 +1765,10 @@ class CostTracker:
                     savings=savings,
                     task_name=task_name,
                     agent_name=agent_name,
+                    cache_creation_tokens=cache_creation_tokens,
                 )
                 if model_name in cls._active_runs[session_id].get("breakdown_by_model", {}):
                     cls._active_runs[session_id]["breakdown_by_model"][model_name]["is_fallback_rate"] = is_fallback_rate
-
-                sess_pf_ns = cls._active_runs[session_id].pop("_preflight_ts_ns", None)
-                if eff_lat_ms is None and sess_pf_ns is not None:
-                    eff_lat_ms = round(max(0.0, (time.perf_counter_ns() - int(sess_pf_ns)) / 1_000_000.0), 2)
 
                 cls._apply_llm_latency_to_run(
                     cls._active_runs[session_id],
@@ -1604,18 +1827,26 @@ class CostTracker:
             return 0.0
 
         clean_tool = tool_name.strip().lower()
+        count = max(0, int(count or 0))
         if custom_cost_usd is not None:
+            raw_custom = float(custom_cost_usd)
+            safe_custom = max(0.0, raw_custom) if math.isfinite(raw_custom) else 0.0
             disc = cls._registry.get_effective_discount(provider or "custom_tool")
-            unit_rate = round(float(custom_cost_usd) * disc, 7)
+            unit_rate = round(safe_custom * disc, 7)
         else:
-            unit_rate = cls._registry.get_tool_fee(clean_tool)
+            unit_rate = cls._registry.get_tool_fee(clean_tool, provider=provider)
 
         total_tool_fee = round(unit_rate * count, 7)
-        effective_id = run_id or "default_session"
+        effective_id = run_id or session_id or "default_session"
+        is_dual = bool(session_id and session_id != effective_id)
 
         with cls._lock:
             if effective_id not in cls._active_runs:
-                cls._active_runs[effective_id] = cls._create_empty_run(effective_id)
+                cls._active_runs[effective_id] = cls._create_empty_run(
+                    effective_id,
+                    scope="turn" if is_dual else "session",
+                    session_id=session_id or effective_id,
+                )
             cls._apply_tool_to_run(
                 cls._active_runs[effective_id],
                 count=count,
@@ -1633,9 +1864,11 @@ class CostTracker:
                 update_run_total=update_run_latency,
             )
 
-            if session_id and session_id != effective_id:
+            if is_dual and session_id:
                 if session_id not in cls._active_runs:
-                    cls._active_runs[session_id] = cls._create_empty_run(session_id)
+                    cls._active_runs[session_id] = cls._create_empty_run(session_id, scope="session", session_id=session_id)
+                else:
+                    cls._touch_active_run(session_id)
                 cls._apply_tool_to_run(
                     cls._active_runs[session_id],
                     count=count,
@@ -1685,18 +1918,31 @@ class CostTracker:
                     run["status"] = clean_status
                     run["is_failure"] = is_failure
                     run["error"] = error
-                    record_info = {
-                        "session_id": session_id,
-                        "run_id": run_id,
-                        "status": clean_status,
-                        "is_failure": is_failure,
-                        "error": error,
-                        "total_tokens": run.get("total_tokens", 0),
-                        "total_cost_usd": run.get("total_cost_usd", 0.0),
-                        "llm_calls": run.get("total_calls", 0),
-                        "tool_calls": run.get("total_tool_calls", 0),
-                        "agent_breakdown": copy.deepcopy(run.get("breakdown_by_agent", {})),
-                    }
+                    # Propagate outcome to agent breakdown entries so standalone sub-agent export rows
+                    # carry accurate failure/success state.
+                    for a_data in (run.get("breakdown_by_agent") or {}).values():
+                        if isinstance(a_data, dict):
+                            a_data["status"] = clean_status
+                            a_data["is_failure"] = is_failure
+                            a_data["error"] = error
+
+            # Build _task_history record from cumulative session_id run first (never clobbered by single-turn run_id)
+            primary_run = cls._active_runs.get(session_id) or (
+                cls._active_runs.get(run_id) if run_id else None
+            )
+            if primary_run is not None:
+                record_info = {
+                    "session_id": session_id,
+                    "run_id": run_id,
+                    "status": clean_status,
+                    "is_failure": is_failure,
+                    "error": error,
+                    "total_tokens": primary_run.get("total_tokens", 0),
+                    "total_cost_usd": primary_run.get("total_cost_usd", 0.0),
+                    "llm_calls": primary_run.get("total_calls", 0),
+                    "tool_calls": primary_run.get("total_tool_calls", 0),
+                    "agent_breakdown": copy.deepcopy(primary_run.get("breakdown_by_agent", {})),
+                }
 
             # If not in active runs, check if already in task history to update
             if not record_info:
@@ -1791,33 +2037,33 @@ class CostTracker:
         effective_session = session_id or effective_turn
 
         with cls._lock:
-            turn_run = None
-            if effective_turn:
-                if pop and effective_turn != effective_session:
-                    turn_run = cls._active_runs.pop(effective_turn, None)
-                else:
-                    turn_run = cls._active_runs.get(effective_turn, None)
+            turn_run = cls._active_runs.get(effective_turn) if effective_turn else None
+            session_run = cls._active_runs.get(effective_session) if effective_session else None
 
-            session_run = None
-            if effective_session:
-                if pop and effective_turn is None:
-                    session_run = cls._active_runs.pop(effective_session, None)
-                else:
-                    session_run = cls._active_runs.get(effective_session, None)
+            if not turn_run and not session_run:
+                return None
 
-        if not turn_run and not session_run:
-            return None
+            # Evaluate budget status BEFORE popping from `_active_runs` so `pop=True` preserves accurate budget state
+            _, _, budget_status = cls.check_budget(run_id=effective_turn, session_id=effective_session)
 
-        turn_dict = (
-            copy.deepcopy(turn_run)
-            if turn_run
-            else cls._create_empty_run(effective_turn or "turn")
-        )
-        session_dict = (
-            copy.deepcopy(session_run)
-            if session_run
-            else copy.deepcopy(turn_dict)
-        )
+            if pop:
+                if effective_turn and effective_turn != effective_session:
+                    cls._active_runs.pop(effective_turn, None)
+                elif effective_turn and session_id is None:
+                    cls._active_runs.pop(effective_turn, None)
+                elif effective_turn is None and effective_session:
+                    cls._active_runs.pop(effective_session, None)
+
+            turn_dict = (
+                copy.deepcopy(turn_run)
+                if turn_run
+                else cls._make_empty_run_dict(effective_turn or "turn", scope="turn", session_id=effective_session)
+            )
+            session_dict = (
+                copy.deepcopy(session_run)
+                if session_run
+                else copy.deepcopy(turn_dict)
+            )
 
         result = dict(session_dict)
         result["turn"] = turn_dict
@@ -1829,16 +2075,15 @@ class CostTracker:
         cls._strip_internal_latency_keys(session_dict)
         cls._strip_internal_latency_keys(result)
 
-        # Evaluate budget status
-        _, _, budget_status = cls.check_budget(run_id=effective_turn, session_id=effective_session)
         result["budget"] = budget_status
         result["session"]["budget"] = budget_status
+        turn_limit_cfg = cls.get_budget(effective_session).get("turn")
         result["turn"]["budget"] = {
-            "limit_usd": cls.get_budget(effective_session).get("turn"),
+            "limit_usd": turn_limit_cfg,
             "current_cost_usd": turn_dict.get("total_cost_usd", 0.0),
             "exceeded": (
-                cls.get_budget(effective_session).get("turn") is not None
-                and turn_dict.get("total_cost_usd", 0.0) >= (cls.get_budget(effective_session).get("turn") or 0.0)
+                turn_limit_cfg is not None
+                and turn_dict.get("total_cost_usd", 0.0) >= (turn_limit_cfg or 0.0)
             ),
         }
 
@@ -1910,5 +2155,14 @@ class CostTracker:
                 error=err_msg,
             )
             raise
+        else:
+            with cls._lock:
+                cur_status = cls._active_runs.get(run_id, {}).get("status", "pending")
+            if cur_status == "pending":
+                cls.record_task_status(
+                    session_id=run_id,
+                    run_id=run_id,
+                    status="success",
+                )
         finally:
             cls.record_turn_latency(run_id=run_id)

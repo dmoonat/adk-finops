@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/adk-finops.svg)](https://pypi.org/project/adk-finops/)
 [![Downloads](https://static.pepy.tech/badge/adk-finops)](https://pepy.tech/project/adk-finops)
-[![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Typing: Typed](https://img.shields.io/badge/typing-typed-green.svg)](src/adk_finops/py.typed)
 
@@ -47,9 +47,9 @@
   - [Zero-Boilerplate Schema Management](#zero-boilerplate-schema-management)
   - [Understanding Streamed Rows & Dimensions (Rollup vs. Attributed Rows)](#understanding-streamed-rows--dimensions-rollup-vs-attributed-rows)
   - [Near-Live FinOps Web Dashboard (`adk-finops dashboard`)](#near-live-finops-web-dashboard-adk-finops-dashboard)
+  - [Unified CLI & Programmatic Reporting (`adk-finops report` — Local Files + BigQuery)](#unified-cli--programmatic-reporting-adk-finops-report--local-files--bigquery)
   - [Cloud-Agnostic & Local Exporters (`JSONL`, `CSV`, `OpenTelemetry`)](#cloud-agnostic--local-exporters-jsonl-csv-opentelemetry)
   - [Sample SQL Queries for Looker Studio](#sample-sql-queries-for-looker-studio)
-- [Limitations & Roadmap (Next Release)](#limitations--roadmap-next-release)
 - [License](#license)
 
 ---
@@ -60,7 +60,7 @@ Building production AI agents with Google ADK involves multi-step tool-calling l
 
 1. **Missing Cumulative Turn Tokens**: In a tool-calling loop (e.g., Call 1 decides to call a tool $\rightarrow$ Tool runs $\rightarrow$ Call 2 generates final response), default event telemetry only displays the token count of *Call 2*, hiding the cost of earlier reasoning calls.
 2. **Thinking / Reasoning Tokens**: Models like Gemini 2.5 Pro separate `thoughtsTokenCount` from `candidatesTokenCount`. If thinking tokens are not explicitly extracted, your token usage will not match your Google Cloud bill.
-3. **MCP vs. Paid Grounding**: Generic keyword matching often misclassifies free local/MCP tools (like `search_documents`) as paid Vertex AI Grounding queries (\$35/1k or \$2.50/1k).
+3. **MCP vs. Paid Grounding**: Generic keyword matching often misclassifies free local/MCP tools (like `search_documents`) as paid Vertex AI Grounding queries (\$14/1k, \$25/1k, \$45/1k, or \$2.50/1k).
 4. **Hardcoded Pricing**: Model prices change frequently, and enterprises negotiate custom volume discounts. Hardcoded rates in application code require constant code updates.
 
 `adk-finops` solves all of these problems with a single lightweight, decoupled plugin.
@@ -69,10 +69,10 @@ Building production AI agents with Google ADK involves multi-step tool-calling l
 
 ## Key Features
 
-- **Native Google ADK Integration**: Intercepts model and tool invocations via the ADK `BasePlugin` lifecycle (`before_run`, `before_model`, `after_model`, `on_event`, `after_tool`, `after_run`).
+- **Native Google ADK Integration**: Intercepts model, tool, and error lifecycles via ADK `BasePlugin` (`before_run`, `before_model`, `after_model`, `on_model_error`, `before_tool`, `after_tool`, `on_tool_error`, `on_agent_error`, `on_event`, `after_run`, `on_run_error`).
 - **Dual-Scope Accounting**: Simultaneously tracks metrics for both the **active turn** (all calls within a user message) and the **cumulative session** (entire conversation history).
-- **Pre-Flight & Post-Call Budget Guards**: Estimate input tokens and projected cost in `before_model_callback` (`< 0.5ms`) using deterministic provider token profiles (`google`, `openai`, `anthropic`, `deepseek`). Block massive 200K+ token dumps (`max_prompt_tokens`) at `$0.00` cloud cost or automatically downgrade models (`gemini-2.5-pro` ➔ `gemini-2.5-flash`) in-place before the request leaves the process.
-- **Automated FinOps Optimization Advisor**: Zero-LLM, deterministic rule engine that analyzes completed session telemetry in `< 1ms` and calculates concrete `$` and `%` savings across **Context Caching Opportunities**, **Thinking Token Alerts** (`thinking_budget=0`), and **Model Right-Sizing** (`gemini-3.5-flash` ➔ `gemini-3.5-flash-lite`, `gemini-2.5-pro` ➔ `gemini-2.5-flash`, `gpt-4o` ➔ `gpt-4o-mini`). Easily toggled on/off via `enable_optimization_advisor=True/False`.
+- **Pre-Flight & Post-Call Budget Guards**: Estimate input tokens and projected cost in `before_model_callback` (`< 0.5ms`) using deterministic provider token profiles (`google`, `openai`, `anthropic`, `deepseek`). Block massive 200K+ token dumps (`max_prompt_tokens`) or over-budget paid tools (`before_tool_callback`) at `$0.00` cloud cost, or automatically downgrade models (`gemini-2.5-pro` ➔ `gemini-2.5-flash`) in-place with strict session/turn/sub-agent isolation.
+- **Automated FinOps Optimization Advisor**: Zero-LLM, deterministic rule engine that analyzes completed session telemetry in `< 1ms` per `(agent, model)` slice with sequential residual compounding across **Context Caching Opportunities** (enforcing per-call `min_cacheable_tokens`), **Thinking Token Alerts** (`thinking_budget=0`), and **Model Right-Sizing** (`gemini-3.1-pro-preview` ➔ `gemini-3.7-flash`, `gemini-3.5-flash` ➔ `gemini-3.5-flash-lite`, `gemini-2.5-pro` ➔ `gemini-2.5-flash`, `gpt-4o` ➔ `gpt-4o-mini`). Easily toggled on/off via `enable_optimization_advisor=True/False`.
 - **Task Outcome & Wasted Spend Analytics**: Distinguishes productive spend (`status="success"`) from wasted capital burned on budget halts, failed retry loops, or silent semantic failures (`status="failed"`, `"error"`, `"budget_exceeded"`). Automatically captures budget circuit-breaker halts and `ctx.state["failed"] = True` workflow states; pairs with `record_task_status()` so teams can flag cleanly returning runs that fail business validation and auto-export crashed sessions to BigQuery.
 - **Context Caching Savings ROI**: Demonstrates financial value by tracking gross cost (cost without caching) vs. actual net cost, reporting exact dollars and percentage saved (e.g. up to 90% savings via Gemini Context Caching).
 - **Decoupled Rate Cards**: Pricing data is stored in clean JSON. Override rates via local file, remote URL, environment variable, or code without modifying the engine.
@@ -106,7 +106,17 @@ pip install "adk-finops[bigquery]"
 pip install "adk-finops[adk]"
 ```
 
-### Full Enterprise Suite (ADK + Rich + BigQuery)
+### With Near-Live Web Dashboard (`FastAPI` + `Uvicorn`)
+```bash
+pip install "adk-finops[dashboard]"
+```
+
+### With OpenTelemetry Span Exporter
+```bash
+pip install "adk-finops[otel]"
+```
+
+### Full Enterprise Suite (ADK + Rich + BigQuery + Dashboard + OpenTelemetry)
 ```bash
 pip install "adk-finops[all]"
 ```
@@ -237,7 +247,7 @@ finops_plugin = FinOpsCostPlugin(
 ### Pre-Flight Estimation (`before_model_callback`)
 Before every outgoing LLM request, `adk-finops` estimates input tokens across system instructions, conversation history, tool schemas, function call/response payloads, and inline multimodal parts in **`< 0.5ms` with zero network overhead** (`estimate_request_tokens(llm_request, model_name=...)`):
 - Automatically resolves the provider (`google`, `openai`, `anthropic`, `deepseek`) from `llm_request.model` and applies provider-specific tokenization profiles (`PROVIDER_TOKEN_PROFILES`).
-- Calculates `projected_cost_usd = current_cost_usd + estimated_call_cost_usd` (accounting for `>200K` context tier pricing and cached tokens).
+- Calculates `projected_cost_usd = current_cost_usd + estimated_call_cost_usd` (accounting for `>128K` and `>200K` context tier pricing and cached tokens).
 - If `projected_cost_usd` would exceed your **Agent**, **Turn**, or **Session** budget (or if `estimated_prompt_tokens > max_prompt_tokens`), `before_model_callback` intervenes **before** the request is sent to the LLM provider — incurring **\$0.00 in cloud charges**.
 
 | Component | Google (`gemini-*`) | OpenAI (`gpt-4o`, `o1`, `o3`) | Anthropic (`claude-*`) | DeepSeek (`deepseek-*`) |
@@ -272,19 +282,18 @@ register_token_profile("mistral", {
 update_token_profile("anthropic", {
     "pdf_page_tokens": 2500,
     "tool_System_preamble_tokens": {"opus_5.5_auto_or_none": 300},
-    ..
 })
 
 # 3. Or via CostTracker / FinOpsCostPlugin
-CostTracker.register_token_profile("meta-llama", {"ascii_chars_per_token": 3.9, ..})
+CostTracker.register_token_profile("meta-llama", {"ascii_chars_per_token": 3.9})
 ```
 
 ### Enforcement Modes
 
 | Mode | Pre-Flight (`before_model_callback`) & Post-Call Behavior | Best Used For |
 | :--- | :--- | :--- |
-| **`"halt"`** *(default)* | Short-circuits `before_model_callback` by returning a safe `LlmResponse` **before** the network request is sent (`$0.00` cloud cost), or halts subsequent calls if breached mid-turn. | Production safeguards, blocking massive 200K+ token dumps before they are billed. |
-| **`"downgrade"`** | Mutates `llm_request.model = fallback_model` (e.g. `gemini-2.5-pro` ➔ `gemini-2.5-flash`) **in-place before the request leaves the process** so the current call immediately executes at the lower rate. | Graceful service degradation with zero user downtime. |
+| **`"halt"`** *(default)* | Short-circuits `before_model_callback` / `before_tool_callback` before network execution (`$0.00` cloud cost), or halts subsequent calls if breached mid-turn by LLM or paid tool/grounding fees. | Production safeguards, blocking massive 200K+ token dumps or runaway paid tools before they are billed. |
+| **`"downgrade"`** | Rewrites `llm_request.model = fallback_model` (e.g. `gemini-2.5-pro` ➔ `gemini-2.5-flash`) **strictly per-request** (never mutating shared `agent.model` singletons) and scopes persistence to the breached budget level (`agent`, `turn`, or `session`) so an over-budget sub-agent never downgrades sibling agents. | Graceful service degradation with zero user downtime and strict multi-session / multi-agent isolation. |
 | **`"warn"`** | Logs a `[FinOps Pre-Flight Guard] Warning` with projected cost and marks `exceeded: True` in session state (`finops_cost.budget`) without interrupting execution. | Soft monitoring and alerting. |
 
 ---
@@ -528,14 +537,14 @@ Every turn and session summary includes this hierarchy inside `breakdown_by_agen
 
 ## Automated FinOps Optimization Advisor
 
-Beyond raw telemetry, `adk-finops` includes an **Automated FinOps Optimization Advisor** (`src/adk_finops/advisor.py`) that analyzes completed sessions in `< 1ms` with **zero LLM calls** and **\$0.00 overhead**, computing concrete dollar and percentage savings directly from your active [`RateCardRegistry`](src/adk_finops/rate_card.py):
+Beyond raw telemetry, `adk-finops` includes an **Automated FinOps Optimization Advisor** ([`src/adk_finops/advisor.py`](src/adk_finops/advisor.py)) that analyzes completed sessions per `(agent, model)` slice in `< 1ms` with **zero LLM calls** and **\$0.00 overhead**, computing concrete dollar and percentage savings directly from your active [`RateCardRegistry`](src/adk_finops/rate_card.py) with **sequential residual compounding** (so stacked insights never double-count the same dollars):
 
 1. **⚡ Context Caching Opportunity**:
-   - Detects agents sending $\ge 2,000$ uncached prompt tokens across $\ge 2$ turns and calculates exact savings from enabling Context Caching (`cached_input_per_1m` vs. `input_per_1m`).
+   - Detects `(agent, model)` slices sending $\ge 2,000$ cumulative uncached prompt tokens across $\ge 2$ turns **whose average prompt per call meets the model's `min_cacheable_tokens` floor** (e.g., `2,048` on Gemini Flash/Flash-Lite, `4,096` on Gemini Pro, `32,768` on Gemini 1.5), skipping slices already heavily cached ($\ge 50\%$ cached + cache-creation coverage).
 2. **🧠 Thinking Token Alert**:
-   - Detects agents where `thoughts_tokens >= 500` account for $\ge 60\%$ of total output token cost, recommending `thinking_budget=0` (or a lower `ThinkingConfig` cap) for routing/classification steps.
+   - Detects slices where `thoughts_tokens >= 500` account for $\ge 60\%$ of total output token cost, recommending `thinking_budget=0` (or a lower `ThinkingConfig` cap) for routing/classification steps.
 3. **🎯 Model Right-Sizing**:
-   - Detects agents using flagship models (`gemini-3.5-pro` $\rightarrow$ `gemini-3.5-flash` $\rightarrow$ `gemini-3.5-flash-lite`, `gemini-2.5-pro` $\rightarrow$ `gemini-2.5-flash`, `gpt-4o` $\rightarrow$ `gpt-4o-mini`, `claude-3-5-sonnet` $\rightarrow$ `claude-3-5-haiku`) for short responses (`< 200` average output tokens) with `0` tool calls, calculating exact savings from switching to the lighter tier.
+   - Evaluates the residual post-caching, post-thinking spend on heavyweight models (`gemini-3.1-pro-preview` $\rightarrow$ `gemini-3.7-flash` $\rightarrow$ `gemini-3.1-flash-lite`, `gemini-3.5-flash` $\rightarrow$ `gemini-3.5-flash-lite`, `gemini-2.5-pro` $\rightarrow$ `gemini-2.5-flash`, `gpt-4o` $\rightarrow$ `gpt-4o-mini`, `claude-sonnet-4` / `claude-3-5-sonnet` $\rightarrow$ `claude-3-5-haiku`) for short responses (`< 200` average output tokens) with `0` tool calls.
 
 ### Enabling or Disabling the Optimization Advisor
 
@@ -831,17 +840,17 @@ status = CostTracker.sync_remote_rate_card(force=True)
    from adk_finops import extract_and_sync_pricing
 
    report = extract_and_sync_pricing(
-       update_default_rates=False,
+       update_default=False,
        output_path="./custom_rates.json",
        include_new_models=True,
-       quiet=False,
+       print_report=True,
    )
    print("Sources synced:", report.sources_succeeded)
    print("Added models:", list(report.added_models.keys()))
    ```
 
 4. **Automated Weekly GitHub Actions Workflow ([`.github/workflows/sync_pricing.yml`](.github/workflows/sync_pricing.yml))**:
-   Runs every Monday at `06:00 UTC` (or manually via `workflow_dispatch` with `include_new_models` enabled by default) to extract live rates and commit any changes to [`src/adk_finops/rates/default_rates.json`](src/adk_finops/rates/default_rates.json).
+   Runs every Monday at `06:00 UTC` (or manually via `workflow_dispatch` with `include_new_models` enabled by default) to extract live rates, commit any changes to [`src/adk_finops/rates/default_rates.json`](src/adk_finops/rates/default_rates.json), bump the patch version, and publish a release via [`release.yml`](.github/workflows/release.yml).
 
 
 ---
@@ -879,9 +888,11 @@ status = CostTracker.sync_remote_rate_card(force=True)
   )
   ```
 - **Per-Agent Tool Cost Attribution (`breakdown_by_tool`)**: Every turn and session tracks `{agent_name: {tool_name: {"calls": count, "total_cost_usd": fee}}}`, rendering a dedicated `Agent | Tool | Calls | Tool Cost` table in the Rich Terminal Summary Box, logging `[FinOps Tools]` at turn end, and exporting `breakdown_by_tool` to **JSONL**, **CSV**, **HTTP**, **BigQuery**, **OpenTelemetry**, and the **Web Dashboard**.
-- **Google Search Grounding & Web Grounding**: Tools named `google_search`, `GoogleSearchTool`, `EnterpriseWebSearchTool`, or carrying `google_search` config attributes incur **\$0.014 / query** (\$14.00 per 1,000 queries; first 5,000 queries/month free) and log as `[FinOps Grounding]`.
-- **Google Maps Grounding**: Incurs **\$0.014 / query** (\$14.00 per 1,000 queries; first 5,000 queries/month free).
-- **Grounding with your data (Vertex AI Search / Datastores)**: Tools matching `vertex_search`, `vertex_ai_search`, `GroundingTool`, or carrying `vertex_ai_search` / `data_store_id` config attributes incur **\$0.0025 / prompt** (\$2.50 per 1,000 prompts) and log as `[FinOps Grounding]`.
+- **Automatic Server-Side `grounding_metadata` & Tool Grounding Billing**: Automatically detects both server-side Gemini Grounding (`llm_response.grounding_metadata`, including SSE streaming chunks, deduplicated against `after_tool_callback`) and ADK Grounding tools, billing per executed query on Gemini 3+/4+ models and 1 fee per grounded prompt on Gemini 2.5 and earlier:
+  - **Google Search Grounding** (`google_search`, `GoogleSearchTool`): **\$0.014** (\$14.00 per 1,000 queries)
+  - **Google Maps Grounding** (`google_maps`, `google_maps_grounding`): **\$0.025** (\$25.00 per 1,000 queries)
+  - **Enterprise Web Search Grounding** (`enterprise_web_search`, `EnterpriseWebSearchTool`): **\$0.045** (\$45.00 per 1,000 queries)
+  - **Grounding with your data (Vertex AI Search / Datastores)** (`vertex_search`, `vertex_ai_search`, `GroundingTool`): **\$0.0025** (\$2.50 per 1,000 prompts)
 - **Free MCP, Database & Local Function Tools**: Un-decorated `McpToolset` / `MCPTool` endpoints, BigQuery toolsets, and local Python functions incur **\$0.00** tool fee.
 
 ---
@@ -934,12 +945,12 @@ And rendered in the Rich / Unicode terminal summary box and the Near-Live Web Da
 ```python
 from adk_finops import CostTracker, BigQueryExporter
 
-# 1. track_run() automatically measures end-to-end turn_latency_ms
+# 1. track_run() supports both `with` and `async with` and measures end-to-end turn_latency_ms
 with CostTracker.track_run("request_123"):
-    # 2. Option A: Context manager automatically times LLM latency (and streaming TTFT)
+    # 2. Option A: Context manager times LLM latency & streaming TTFT (`with` or `async with`)
     with CostTracker.track_llm_call("request_123", model_name="gemini-3.7-flash", agent_name="researcher") as call:
-        # Execute your SDK call (sync or async `async with CostTracker.track_llm_call(...)`)
-        # Optional for streaming: call.mark_first_token() on first chunk
+        # Execute your SDK call; pass raw Google GenAI / OpenAI / Anthropic response via `call.set_response(resp)`
+        # or record token counts explicitly (optional for streaming: `call.mark_first_token()` on first chunk):
         call.record_usage(
             prompt_tokens=1500,
             completion_tokens=250,
@@ -947,7 +958,7 @@ with CostTracker.track_run("request_123"):
             cached_tokens=0,
         )
 
-    # 3. Option B: Time tool execution with track_tool_call() (or pass latency_ms=... directly)
+    # 3. Option B: Time tool execution with track_tool_call() (`with` or `async with`)
     with CostTracker.track_tool_call("request_123", tool_name="google_search", agent_name="researcher"):
         pass  # Execute external tool / search API
 
@@ -978,11 +989,21 @@ print(f"Latency:     {summary['latency_ms']:.1f}ms (Out: {summary['output_tokens
 | `GOOGLE_CLOUD_LOCATION` | `str` | Primary ADK environment variable for region detection (e.g., `"global"`, `"us-central1"`). Non-global regions automatically apply `non_global` rates. |
 | `ADK_FINOPS_REGION` | `str` | Fallback pricing region if `GOOGLE_CLOUD_LOCATION` is not set (defaults to `"global"`). |
 | `ADK_FINOPS_EFFECTIVE_DATE` | `str` | ISO date (`YYYY-MM-DD`) to evaluate date-tiered pricing such as `standard_pricing_2027` (defaults to today's date). |
-| `ADK_FINOPS_RATE_CARD_PATH` | `str` | Absolute or relative path to a custom JSON rate card file. |
+| `ADK_FINOPS_RATE_CARD_PATH` | `str` | Absolute or relative path (or HTTPS URL) to a custom JSON rate card file. |
+| `ADK_FINOPS_SYNC_REMOTE_RATES` | `bool` | Sync the local rate card cache (`~/.cache/adk-finops/remote_rates.json`) from the remote rate card URL (`"true"` or `"false"`). |
+| `ADK_FINOPS_REMOTE_RATE_CARD_URL` | `str` | Custom HTTPS endpoint used when syncing remote rate cards. |
+| `ADK_FINOPS_TOKEN_PROFILES_PATH` | `str` | Path to a custom JSON tokenization profiles file for pre-flight estimation. |
 | `ADK_FINOPS_DISCOUNT_PERCENT` | `float` | Global enterprise discount percentage (e.g., `15.0` for 15%). |
 | `ADK_FINOPS_MAX_PROMPT_TOKENS` | `int` | Hard pre-flight ceiling on estimated input prompt tokens per LLM call (e.g., `200000`). |
 | `ADK_FINOPS_PREFLIGHT_GUARD` | `bool` | Enable or disable pre-flight token & budget estimation in `before_model_callback` (`"true"` or `"false"`, default `"true"`). |
 | `ADK_FINOPS_OPTIMIZATION_ADVISOR` | `bool` | Toggle the Automated FinOps Optimization Advisor (`"true"` or `"false"`). |
+| `ADK_FINOPS_BIGQUERY_TABLE` | `str` | Target BigQuery table (`project.dataset.table`) for streaming telemetry. |
+| `ADK_FINOPS_JSONL_PATH` | `str` | Local output path for `JSONLExporter`. |
+| `ADK_FINOPS_CSV_PATH` | `str` | Local output path for `CSVExporter`. |
+| `ADK_FINOPS_ENABLE_OTEL` | `bool` | Enable `OpenTelemetryExporter` (`"true"` or `"false"`). Also enabled if `OTEL_EXPORTER_OTLP_ENDPOINT` or `PHOENIX_COLLECTOR_ENDPOINT` is set. |
+| `ADK_FINOPS_ENABLE_DASHBOARD` | `bool` | Start the embedded Near-Live Web Dashboard in a background thread (`"true"` or `"false"`). |
+| `ADK_FINOPS_DASHBOARD_ENDPOINT` | `str` | Remote dashboard URL for `HTTPExporter` (`POST /api/ingest`). |
+| `ADK_FINOPS_DASHBOARD_API_KEY` | `str` | Pre-shared secret (`X-FinOps-Key`) authenticating `HTTPExporter` with `/api/ingest`. |
 
 ### Plugin Initialization Parameters
 
@@ -992,10 +1013,12 @@ FinOpsCostPlugin(
     default_model: str = "gemini-2.5-flash",
     rate_card_path: str | Path | None = None,
     rate_card: dict[str, Any] | None = None,
-    tool_rates: dict[str, float] | None = None,
+    sync_remote_rates: bool = False,
+    remote_rate_card_url: str | None = None,
+    remote_cache_ttl_seconds: int | None = None,
     discount_percent: float | None = None,
     region: str | None = None,
-    effective_date: str | date | None = None,
+    effective_date: str | None = None,
     budget_limit_usd: float | None = None,
     turn_budget_limit_usd: float | None = None,
     agent_budgets: dict[str, float] | None = None,
@@ -1005,32 +1028,59 @@ FinOpsCostPlugin(
     fallback_model: str = "gemini-2.5-flash",
     render_terminal_box: bool = True,
     enable_optimization_advisor: bool = True,
+    bigquery_table: str | None = None,
+    bigquery_export_scope: str = "session",  # "session", "turn", or "both"
+    bigquery_tags: dict[str, Any] | None = None,
+    bigquery_auto_create_table: bool = True,
+    jsonl_path: str | Path | None = None,
+    csv_path: str | Path | None = None,
+    enable_otel: bool = False,
+    otlp_endpoint: str | None = None,
+    enable_dashboard: bool = False,
+    dashboard_port: int = 8088,
+    dashboard_endpoint: str | None = None,
+    dashboard_api_key: str | None = None,
+    exporters: list[Any] | None = None,
+    export_scope: str | None = None,
+    export_tags: dict[str, Any] | None = None,
+    tool_rates: dict[str, float] | None = None,
+    token_profiles: dict[str, dict[str, Any]] | None = None,
+    token_profiles_path: str | Path | None = None,
 )
 ```
 
 | Parameter | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
 | `default_model` | `str` | `"gemini-2.5-flash"` | Fallback model name if not reported by the LLM response. |
-| `rate_card_path` | `str \| Path` | `None` | Path to custom rate card JSON file. |
+| `rate_card_path` | `str \| Path` | `None` | Path or HTTPS URL to a custom rate card JSON file. |
+| `rate_card` | `dict[str, Any]` | `None` | Inline custom rate card dictionary (`{"models": ..., "tools": ...}`). |
+| `sync_remote_rates` | `bool` | `False` | Sync latest remote `default_rates.json` with local disk caching (`remote_cache_ttl_seconds`). |
 | `tool_rates` | `dict[str, float]` | `None` | Custom per-call tool fees in USD (e.g. `{"bloomberg_mcp": 0.05}`). |
+| `token_profiles` / `token_profiles_path` | `dict \| Path` | `None` | Custom provider tokenization profile overrides for pre-flight estimation. |
 | `discount_percent` | `float` | `None` | Enterprise volume discount percentage (e.g. `15.0` for 15%). |
 | `region` | `str \| None` | `None` | Pricing region override. When `None`, auto-detects from `GOOGLE_CLOUD_LOCATION` $\rightarrow$ `ADK_FINOPS_REGION` $\rightarrow$ `"global"`. |
-| `effective_date` | `str \| date` | `None` | Optional ISO date (`"YYYY-MM-DD"`) for date-tiered pricing (e.g. `"2027-01-01"` for 2027 standard rates). |
+| `effective_date` | `str \| None` | `None` | Optional ISO date (`"YYYY-MM-DD"`) for date-tiered pricing (e.g. `"2027-01-01"` for 2027 standard rates). |
 | `budget_limit_usd` | `float` | `None` | Maximum cumulative spending limit in USD for the entire chat session. |
 | `turn_budget_limit_usd` | `float` | `None` | Maximum spending limit in USD for any single user turn. |
 | `agent_budgets` | `dict[str, float]` | `None` | Per-agent spending caps in USD (e.g. `{"researcher": 0.50, "coder": 1.00}`). |
 | `max_prompt_tokens` | `int` | `None` | Optional hard cap on estimated input prompt tokens per LLM call (e.g. `200_000` to block `>200K` tier charges). |
 | `preflight_budget_guard` | `bool` | `True` | Estimates input tokens and projected cost in `before_model_callback` before sending the LLM request. |
-| `on_budget_exceeded` | `str` | `"halt"` | Action on budget breach: `"halt"` (short-circuit/block), `"warn"`, or `"downgrade"` (in-place model switch). |
+| `on_budget_exceeded` | `str` | `"halt"` | Action on budget breach: `"halt"` (short-circuit/block), `"warn"`, or `"downgrade"` (scoped per-request model switch). |
 | `fallback_model` | `str` | `"gemini-2.5-flash"` | Target model when using `"downgrade"` mode. |
-| `render_terminal_box` | `bool` | `True` | Renders a beautiful color-coded summary box to stdout at the end of each turn. |
+| `render_terminal_box` | `bool` | `True` | Renders a color-coded summary box to stdout at the end of each turn. |
 | `enable_optimization_advisor` | `bool` | `True` | Enables deterministic FinOps Optimization Insights in the summary box and `get_summary()`. |
+| `bigquery_table` | `str \| None` | `None` | Target BigQuery table (`project.dataset.table`) for background streaming. |
+| `jsonl_path` / `csv_path` | `str \| Path` | `None` | Local file paths for `JSONLExporter` and `CSVExporter`. |
+| `enable_otel` / `otlp_endpoint` | `bool \| str` | `False` | Export OpenTelemetry `gen_ai.finops.*` spans and attributes. |
+| `enable_dashboard` / `dashboard_port` | `bool \| int` | `False` / `8088` | Launch the embedded FastAPI web dashboard in a background daemon thread. |
+| `dashboard_endpoint` / `dashboard_api_key` | `str \| None` | `None` | Push telemetry over HTTP (`POST /api/ingest`) to a centralized `adk-finops dashboard` server. |
+| `exporters` / `export_scope` / `export_tags` | `list \| str \| dict` | `None` | Custom exporter instances, export scope (`"session"`, `"turn"`, or `"both"`), and metadata tags. |
 
 ---
 
 ## Built-In Model Rate Cards
 
-The bundled [`default_rates.json`](src/adk_finops/rates/default_rates.json) contains official public pricing (USD per 1M tokens, sourced from [Google Cloud Generative AI Pricing](https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing)):
+The bundled [`default_rates.json`](src/adk_finops/rates/default_rates.json) ships **5,100+ generative model rate cards** across Google Cloud, OpenAI, Anthropic, DeepSeek, Mistral, Meta Llama, Cohere, Qwen, AWS Bedrock, Azure, and Vertex AI (USD per 1M tokens, sourced from [Google Cloud Generative AI Pricing](https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing) and the LiteLLM registry, including `>128k` and `>200k` context tiers, `min_cacheable_tokens`, and Anthropic cache-write multipliers). Key flagship models include:
 
 | Model | Provider | Input / 1M (`<=200k`) | Output / 1M (`<=200k`) | Cached / 1M (`<=200k`) | Context `>200k` (`_gt_200k`) / Regional (`non_global`) / 2027 Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -1145,8 +1195,8 @@ In data warehousing and BI rollup patterns, `NULL` is assigned to dimension colu
   - `agent_name` is `NULL` (can be displayed as `'OVERALL'` or `'TOTAL'` via `COALESCE(agent_name, 'OVERALL')`).
   - If multiple models were used in the run, `model_name` is `NULL` (the complete distribution is preserved in the `breakdown_by_model` JSON column). If only a single model was used, `model_name` is set to that model.
 - **Attributed Agent Rows (`agent_name IS NOT NULL`)**:
-  - Emitted for each sub-agent participating in the turn/session (`agent_name = 'research_agent'`, etc.).
-  - `model_name` contains the primary model invoked by that agent (e.g. `gemini-2.5-pro`, `gemini-2.5-flash`).
+  - Emitted for each sub-agent participating in the turn/session (`agent_name = 'research_agent'`, etc.), or per-model slice on standalone multi-model runs where no explicit `agent_name` was passed.
+  - `model_name` contains the model(s) invoked by that agent (with exact per-model token and cost slices preserved in `breakdown_by_model`).
 
 #### Querying Best Practices (Avoiding Double-Counting)
 Because both aggregate rows and attributed breakdown rows coexist in the same table, write your SQL queries according to the level of granularity you need:
@@ -1166,11 +1216,11 @@ Because both aggregate rows and attributed breakdown rows coexist in the same ta
   GROUP BY 1;
   ```
 
-- **To query by model:**
+- **To query by model (filtering to attributed rows to avoid double-counting with the aggregate):**
   ```sql
   SELECT model_name, SUM(total_cost_usd) AS model_spend
   FROM `my-gcp-project.finops.agent_costs`
-  WHERE scope = 'session' AND model_name IS NOT NULL
+  WHERE scope = 'session' AND agent_name IS NOT NULL AND model_name IS NOT NULL
   GROUP BY 1;
   ```
 
@@ -1181,7 +1231,7 @@ Because both aggregate rows and attributed breakdown rows coexist in the same ta
 ![Near-Live FinOps Web Dashboard — Overview](https://raw.githubusercontent.com/dmoonat/adk-finops/main/img/all_dashboard.png)
 
 
-`adk-finops` includes a built-in, zero-extra-dependency **FastAPI + Chart.js Near-Live Web Dashboard** that auto-refreshes every **2 seconds**, aggregating:
+`adk-finops` includes a built-in **FastAPI + Chart.js Near-Live Web Dashboard** (`pip install "adk-finops[dashboard]"`) that auto-refreshes every **2 seconds**, aggregating:
 1. **Live In-Memory `CostTracker` State:** Watch tokens and spend accumulate in real time while an agent is mid-execution.
 2. **Local Timestamped `.jsonl` & `.csv` Logs:** Automatically scans `logs/<YYYYMMDD_HHMMSS>/*.jsonl` and `*.csv`.
 3. **Remote HTTP Push (`POST /api/ingest`):** Receives telemetry pushed over HTTP from remote agent containers (`HTTPExporter` / `dashboard_endpoint`) and persists it to `<log_dir>/ingested_costs.jsonl`.
@@ -1294,7 +1344,7 @@ Because `adk-finops dashboard` is a self-hosted FastAPI server (not a third-part
 ---
 
 #### How Hybrid Local + BigQuery Deduplication Works
-When **both** local logs (`jsonl_path` / `csv_path`) and `bigquery_table` are enabled, the dashboard deduplicates every record by `(session_id, scope, agent_name)`:
+When **both** local logs (`jsonl_path` / `csv_path`) and `bigquery_table` are enabled, the dashboard deduplicates every record by `(session_id, scope, turn_id, agent_name, model_name)`:
 - **Zero Double-Counting:** Active and local sessions load in `0ms` from memory/disk; if the same `session_id` also exists in BigQuery, the duplicate cloud row is ignored.
 - **Historical Backfill:** Older runs or teammate sessions that exist **only** in BigQuery are seamlessly merged into the dashboard when **Include BigQuery** is checked.
 

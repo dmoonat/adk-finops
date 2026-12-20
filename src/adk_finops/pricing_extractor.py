@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .rate_card import _create_ssl_context, _read_bounded_response, _validate_http_url
+from .rate_card import _open_safe_url, _read_bounded_response, _validate_http_url
 from .rates import DEFAULT_RATES_FILE
 
 logger = logging.getLogger("adk_finops.pricing_extractor")
@@ -72,6 +72,7 @@ def _load_google_baseline_rates(
 
 # Mapping from adk-finops model names to candidate keys in LiteLLM's pricing registry
 LITELLM_MODEL_KEY_MAP: dict[str, tuple[str, list[str]]] = {
+    "gemini-3.1-pro": ("google", ["gemini/gemini-3.1-pro-preview", "vertex_ai/gemini-3.1-pro-preview", "gemini-3.1-pro-preview", "gemini-3.1-pro"]),
     "gemini-2.5-pro": ("google", ["gemini/gemini-2.5-pro", "vertex_ai/gemini-2.5-pro", "gemini-2.5-pro"]),
     "gemini-2.5-flash": ("google", ["gemini/gemini-2.5-flash", "vertex_ai/gemini-2.5-flash", "gemini-2.5-flash"]),
     "gemini-2.5-flash-lite": (
@@ -95,6 +96,10 @@ LITELLM_MODEL_KEY_MAP: dict[str, tuple[str, list[str]]] = {
         "anthropic",
         ["claude-3-5-haiku-latest", "claude-3-5-haiku-20241022", "anthropic/claude-3-5-haiku-latest"],
     ),
+    "deepseek-chat": ("deepseek", ["deepseek/deepseek-chat", "deepseek-chat"]),
+    "deepseek-v3": ("deepseek", ["deepseek/deepseek-chat", "deepseek-chat", "deepseek/deepseek-v3", "deepseek-v3"]),
+    "deepseek-reasoner": ("deepseek", ["deepseek/deepseek-reasoner", "deepseek-reasoner"]),
+    "deepseek-r1": ("deepseek", ["deepseek/deepseek-reasoner", "deepseek-reasoner", "deepseek/deepseek-r1", "deepseek-r1"]),
 }
 
 OPTIONAL_DISCOVERY_MODELS: dict[str, tuple[str, list[str]]] = {
@@ -124,6 +129,26 @@ OPTIONAL_DISCOVERY_MODELS: dict[str, tuple[str, list[str]]] = {
 }
 
 
+_NON_GENERATIVE_MODES = frozenset({
+    "image_generation",
+    "video_generation",
+    "audio_speech",
+    "audio_transcription",
+    "moderation",
+    "rerank",
+    "embedding",
+})
+
+_CURATED_OVERLAY_KEYS = (
+    "non_global",
+    "standard_pricing_2027",
+    "min_cacheable_tokens",
+    "input_per_1m_gt_200k",
+    "output_per_1m_gt_200k",
+    "cached_input_per_1m_gt_200k",
+)
+
+
 def _normalize_litellm_provider(raw_provider: Any, model_key: str) -> str:
     """Normalizes LiteLLM provider identifiers into canonical adk-finops provider names."""
     p = str(raw_provider or "").strip().lower()
@@ -131,12 +156,13 @@ def _normalize_litellm_provider(raw_provider: Any, model_key: str) -> str:
         "gemini",
         "google",
         "vertex_ai",
-        "vertex_ai-language-models",
-        "vertex_ai-text-models",
-        "vertex_ai-embedding-models",
         "palm",
-    ):
+    ) or p.startswith("vertex_ai-"):
         return "google"
+    if p in ("bedrock", "bedrock_converse", "bedrock_mantle") or p.startswith("bedrock_"):
+        return "bedrock"
+    if p in ("azure", "azure_ai", "azure_text") or p.startswith("azure_"):
+        return "azure"
     if p in ("openai", "text-completion-openai"):
         return "openai"
     if p in ("anthropic",):
@@ -169,6 +195,11 @@ def _parse_litellm_model_spec(
     """Converts a single LiteLLM model registry entry into an adk-finops model rate dictionary."""
     import math
 
+    mode = str(entry.get("mode") or "").strip().lower()
+    raw_prov = str(entry.get("litellm_provider") or "").strip().lower()
+    if mode in _NON_GENERATIVE_MODES or "embedding" in raw_prov or "rerank" in raw_prov:
+        return None
+
     in_tok = entry.get("input_cost_per_token")
     out_tok = entry.get("output_cost_per_token")
     if in_tok is None and out_tok is None:
@@ -185,20 +216,20 @@ def _parse_litellm_model_spec(
 
     in_1m = round(in_val * 1_000_000, 6)
     out_1m = round(out_val * 1_000_000, 6)
+    if in_1m == 0.0 and out_1m == 0.0:
+        return None
 
-    default_cache_ratio = 0.10 if provider in ("anthropic", "google", "deepseek") else 0.25
+    # Only assign a discounted cached rate when upstream explicitly advertises cache_read_input_token_cost.
+    # Otherwise default cached_input_per_1m = input_per_1m (no fabricated caching discount).
     cache_tok = entry.get("cache_read_input_token_cost")
+    cache_1m = in_1m
     if cache_tok is not None:
         try:
             c_val = float(cache_tok)
             if math.isfinite(c_val) and c_val >= 0.0:
                 cache_1m = round(c_val * 1_000_000, 6)
-            else:
-                cache_1m = round(in_1m * default_cache_ratio, 6)
         except (TypeError, ValueError):
-            cache_1m = round(in_1m * default_cache_ratio, 6)
-    else:
-        cache_1m = round(in_1m * default_cache_ratio, 6)
+            cache_1m = in_1m
 
     model_dict: dict[str, Any] = {
         "provider": provider,
@@ -206,6 +237,15 @@ def _parse_litellm_model_spec(
         "output_per_1m": out_1m,
         "cached_input_per_1m": cache_1m,
     }
+
+    cache_create_tok = entry.get("cache_creation_input_token_cost")
+    if cache_create_tok is not None:
+        try:
+            cc_val = float(cache_create_tok)
+            if math.isfinite(cc_val) and cc_val > 0.0:
+                model_dict["cache_creation_per_1m"] = round(cc_val * 1_000_000, 6)
+        except (TypeError, ValueError):
+            pass
 
     # Check >200K high-context tier fields in LiteLLM
     for src_key, dst_key in (
@@ -281,16 +321,20 @@ class GoogleCloudPricingExtractor:
         if extra_headers:
             headers.update(extra_headers)
         req = urllib.request.Request(safe_url, headers=headers)
-        ctx = _create_ssl_context() if safe_url.lower().startswith("https://") else None
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds, context=ctx) as resp:
+        with _open_safe_url(req, timeout=self.timeout_seconds, allow_http=True) as resp:
             return _read_bounded_response(resp).decode("utf-8", errors="replace")
 
     def extract_from_google_pricing_pages(
         self,
         base_rate_card_path: str | Path = DEFAULT_RATES_FILE,
     ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-        """Fetches the canonical Google Cloud Gemini Enterprise Agent Platform pricing page and parses Gemini tiers."""
-        extracted: dict[str, dict[str, Any]] = _load_google_baseline_rates(base_rate_card_path)
+        """Fetches the canonical Google Cloud Gemini Enterprise Agent Platform pricing page and preserves curated Gemini tiers."""
+        baseline = _load_google_baseline_rates(base_rate_card_path)
+        extracted: dict[str, dict[str, Any]] = {
+            k: v
+            for k, v in baseline.items()
+            if "/" not in k and any(ck in v for ck in _CURATED_OVERLAY_KEYS)
+        }
         succeeded_sources: list[str] = []
 
         try:
@@ -304,14 +348,25 @@ class GoogleCloudPricingExtractor:
         return extracted, succeeded_sources
 
     def _parse_google_html_snippets(self, html: str, target: dict[str, dict[str, Any]]) -> None:
-        """Parses HTML/JSON pricing structures from the Gemini Enterprise Agent Platform pricing page."""
-        # Strip HTML tags into normalized text lines to scan for explicit per-1M token updates
+        """Parses explicit per-1M token updates from the Gemini Enterprise Agent Platform pricing page."""
         clean_text = re.sub(r"<[^>]+>", " ", html)
         clean_text = re.sub(r"\s+", " ", clean_text)
-
-        # Verify grounding fees if mentioned ($35 / 1,000 queries or $14 / 1,000 queries)
-        # (Maintains backward compatibility while detecting explicit changes)
-        _ = clean_text
+        # Scan for unambiguous `<model_id> ... $<in> ... $<out>` rows if structured inline JSON is embedded
+        for m_key in list(target.keys()):
+            pattern = re.compile(
+                rf"\b{re.escape(m_key)}\b[^$]{{0,80}}\$(\d+\.\d{{1,4}})[^$]{{1,60}}\$(\d+\.\d{{1,4}})",
+                re.IGNORECASE,
+            )
+            match = pattern.search(clean_text)
+            if match:
+                try:
+                    in_rate = float(match.group(1))
+                    out_rate = float(match.group(2))
+                    if 0.01 <= in_rate <= 100.0 and 0.01 <= out_rate <= 200.0 and out_rate >= in_rate:
+                        target[m_key]["input_per_1m"] = in_rate
+                        target[m_key]["output_per_1m"] = out_rate
+                except ValueError:
+                    pass
 
     def extract_from_gcp_billing_catalog(
         self,
@@ -321,25 +376,46 @@ class GoogleCloudPricingExtractor:
         if not self.gcp_billing_api_key:
             return {}, False
 
-        google_baseline = _load_google_baseline_rates(base_rate_card_path)
-        url = GCP_BILLING_SKUS_URL_TEMPLATE.format(
+        google_baseline = {
+            k: v for k, v in _load_google_baseline_rates(base_rate_card_path).items() if "/" not in k
+        }
+        base_url = GCP_BILLING_SKUS_URL_TEMPLATE.format(
             service_id=GCP_BILLING_VERTEX_SERVICE_ID,
         )
         try:
-            raw = self._fetch_text(
-                url,
-                extra_headers={"X-Goog-Api-Key": self.gcp_billing_api_key.strip()},
-            )
-            payload = json.loads(raw)
-            skus = payload.get("skus", [])
-            if not isinstance(skus, list):
+            skus: list[dict[str, Any]] = []
+            page_token: str | None = None
+            for _ in range(10):
+                url = f"{base_url}&pageToken={urllib.parse.quote(page_token)}" if page_token else base_url
+                raw = self._fetch_text(
+                    url,
+                    extra_headers={"X-Goog-Api-Key": self.gcp_billing_api_key.strip()},
+                )
+                payload = json.loads(raw)
+                page_skus = payload.get("skus", [])
+                if isinstance(page_skus, list):
+                    skus.extend(page_skus)
+                page_token = payload.get("nextPageToken")
+                if not page_token:
+                    break
+
+            if not skus:
                 return {}, False
 
             sku_rates: dict[str, dict[str, Any]] = {}
+            # Sort longest keys first so 'gemini-2.5-flash-lite' is evaluated before 'gemini-2.5-flash'
+            sorted_baseline_keys = sorted(google_baseline.keys(), key=len, reverse=True)
             for sku in skus:
                 desc = str(sku.get("description", "")).lower()
                 if "gemini" not in desc:
                     continue
+                # Skip batch, audio/speech/image, regional uplift, or long-context (>128k/>200k) SKUs for standard text global base rates
+                if any(skip_tok in desc for skip_tok in ("batch", "audio", "speech", "image", "video", "200k", "128k", "long context")):
+                    continue
+                service_regions = [str(r).lower() for r in (sku.get("serviceRegions") or [])]
+                if service_regions and "global" not in service_regions:
+                    continue
+
                 pricing_info = sku.get("pricingInfo", [])
                 if not pricing_info:
                     continue
@@ -363,16 +439,23 @@ class GoogleCloudPricingExtractor:
                 if per_1m <= 0:
                     continue
 
-                for model_key in google_baseline:
+                norm_desc = re.sub(r"[\s_]+", "-", desc)
+                for model_key in sorted_baseline_keys:
                     short_key = model_key.replace("-preview", "")
-                    if short_key in desc:
-                        entry = sku_rates.setdefault(model_key, {"provider": "google"})
-                        if "input" in desc and "cache" not in desc:
-                            entry["input_per_1m"] = per_1m
-                        elif "output" in desc:
-                            entry["output_per_1m"] = per_1m
-                        elif "cache" in desc:
-                            entry["cached_input_per_1m"] = per_1m
+                    match = re.search(rf"\b{re.escape(short_key)}(?:-([a-z0-9]+))?\b", norm_desc)
+                    if not match:
+                        continue
+                    trailing = (match.group(1) or "").lower()
+                    if trailing in ("lite", "live", "tts", "audio", "flash", "pro") and trailing not in short_key:
+                        continue
+                    entry = sku_rates.setdefault(model_key, {"provider": "google"})
+                    if "text input" in desc or ("input" in desc and "cache" not in desc):
+                        entry["input_per_1m"] = per_1m
+                    elif "text output" in desc or ("output" in desc and "thought" not in desc):
+                        entry["output_per_1m"] = per_1m
+                    elif "cache" in desc and "storage" not in desc:
+                        entry["cached_input_per_1m"] = per_1m
+                    break
 
             return sku_rates, True
         except Exception as e:
@@ -475,15 +558,21 @@ class GoogleCloudPricingExtractor:
         if gcp_sku_ok:
             sources_succeeded.append("gcp_cloud_billing_catalog_api")
 
-        # Combine candidates: start with LiteLLM, then overlay canonical Google Cloud rates (preserving
-        # non_global, standard_pricing_2027, and verified >200K tiers), then overlay live GCP Billing SKUs.
+        # Combine candidates: start with LiteLLM, then overlay curated Google Cloud tiers (`non_global`,
+        # `standard_pricing_2027`, `min_cacheable_tokens`, `_gt_200k` when missing upstream) without freezing
+        # base input/output/cached rates on models already present in LiteLLM, then overlay live GCP Billing SKUs.
         combined_candidates: dict[str, dict[str, Any]] = {}
         for m_name, m_rates in litellm_models.items():
             combined_candidates[m_name] = copy.deepcopy(m_rates)
 
         for m_name, g_rates in google_models.items():
-            target = combined_candidates.setdefault(m_name, {})
-            target.update(copy.deepcopy(g_rates))
+            if m_name in combined_candidates:
+                target = combined_candidates[m_name]
+                for ck in _CURATED_OVERLAY_KEYS:
+                    if ck in g_rates and target.get(ck) is None:
+                        target[ck] = copy.deepcopy(g_rates[ck])
+            else:
+                combined_candidates[m_name] = copy.deepcopy(g_rates)
 
         for m_name, sku_rates in gcp_sku_models.items():
             target = combined_candidates.setdefault(m_name, {})
@@ -664,8 +753,15 @@ def extract_and_sync_pricing(
     include_new_models: bool = True,
     gcp_billing_api_key: str | None = None,
     print_report: bool = True,
+    *,
+    update_default_rates: bool | None = None,
+    quiet: bool | None = None,
 ) -> PricingDiffReport:
     """High-level entry point to run the pricing extraction framework and optionally write output JSON."""
+    if update_default_rates is not None:
+        update_default = bool(update_default_rates)
+    if quiet is not None:
+        print_report = not bool(quiet)
     extractor = GoogleCloudPricingExtractor(
         gcp_billing_api_key=gcp_billing_api_key,
         include_new_models=include_new_models,

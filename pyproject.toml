@@ -8,7 +8,7 @@ version = "1.1.1"
 description = "Universal LLM FinOps cost and token tracking plugin for Google Agent Development Kit (ADK) and LLM workflows."
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [
     { name = "Deepak Moonat" }
 ]
@@ -25,9 +25,7 @@ keywords = [
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -47,16 +45,33 @@ rich = [
 bigquery = [
     "google-cloud-bigquery>=3.0.0"
 ]
+dashboard = [
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0"
+]
+otel = [
+    "opentelemetry-api>=1.20.0",
+    "opentelemetry-sdk>=1.20.0"
+]
 all = [
     "google-adk>=0.1.0",
     "rich>=13.0.0",
-    "google-cloud-bigquery>=3.0.0"
+    "google-cloud-bigquery>=3.0.0",
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "opentelemetry-api>=1.20.0",
+    "opentelemetry-sdk>=1.20.0"
 ]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.20.0",
+    "httpx>=0.24.0",
     "rich>=13.0.0",
-    "google-cloud-bigquery>=3.0.0"
+    "google-cloud-bigquery>=3.0.0",
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "opentelemetry-api>=1.20.0",
+    "opentelemetry-sdk>=1.20.0"
 ]
 
 [project.scripts]

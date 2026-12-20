@@ -14,6 +14,8 @@
 
 """Tests for local file (JSONL, CSV) and OpenTelemetry exporters."""
 
+from __future__ import annotations
+
 import csv
 import json
 from pathlib import Path

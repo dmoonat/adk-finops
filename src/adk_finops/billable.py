@@ -17,10 +17,24 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
 logger = logging.getLogger("adk_finops.billable")
+
+
+def _safe_fee_float(val: Any, default: float = 0.0) -> float:
+    """Coerces a fee value to a finite non-negative float."""
+    if val is None:
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num) or num < 0.0:
+        return default
+    return num
 
 
 def is_error_tool_result(result: Any) -> bool:
@@ -35,6 +49,13 @@ def is_error_tool_result(result: Any) -> bool:
         status = str(result.get("status", "")).strip().lower()
         if status in ("error", "failed", "failure"):
             return True
+        return False
+    # Support structured MCP CallToolResult / tool response objects (e.g. result.isError == True)
+    if getattr(result, "isError", None) is True or getattr(result, "is_error", None) is True:
+        return True
+    status_attr = getattr(result, "status", None)
+    if isinstance(status_attr, str) and status_attr.strip().lower() in ("error", "failed", "failure"):
+        return True
     return False
 
 
@@ -54,11 +75,14 @@ class BillableToolSpec:
             return 0.0
         if callable(self.fee_fn):
             try:
-                return max(0.0, float(self.fee_fn(tool_args or {}, result)))
+                raw = float(self.fee_fn(tool_args or {}, result))
+                if math.isfinite(raw):
+                    return max(0.0, raw)
+                logger.warning(f"[FinOps @billable] Non-finite fee_fn output '{raw}' for '{self.tool_name}'; falling back to base fee.")
             except Exception as e:
                 logger.warning(f"[FinOps @billable] fee_fn evaluation failed for '{self.tool_name}': {e}")
-                return max(0.0, float(self.fee))
-        return max(0.0, float(self.fee))
+            return _safe_fee_float(self.fee, 0.0)
+        return _safe_fee_float(self.fee, 0.0)
 
 
 def extract_billable_spec(tool: Any) -> BillableToolSpec | None:
@@ -78,25 +102,30 @@ def extract_billable_spec(tool: Any) -> BillableToolSpec | None:
             if isinstance(spec, BillableToolSpec):
                 return spec
 
+    raw_tool_name = getattr(tool, "name", None)
+    clean_tool_name = raw_tool_name.strip() if isinstance(raw_tool_name, str) and raw_tool_name.strip() else None
+
     # 2. Check ADK tool metadata / custom_metadata dicts (e.g., {"finops_fee": 0.01} or {"billable": {...}})
     for meta_attr in ("custom_metadata", "metadata"):
         meta = getattr(tool, meta_attr, None)
         if isinstance(meta, dict):
             if "finops_fee" in meta or "billable_fee" in meta:
-                raw_fee = meta.get("finops_fee", meta.get("billable_fee", 0.0))
+                raw_fee = meta.get("finops_fee")
+                if raw_fee is None:
+                    raw_fee = meta.get("billable_fee", 0.0)
                 return BillableToolSpec(
-                    fee=float(raw_fee),
-                    provider=str(meta.get("provider", "custom_tool")),
-                    tool_name=getattr(tool, "name", None),
+                    fee=_safe_fee_float(raw_fee, 0.0),
+                    provider=str(meta.get("provider") or "custom_tool"),
+                    tool_name=clean_tool_name,
                     charge_on_error=bool(meta.get("charge_on_error", False)),
                 )
             if isinstance(meta.get("billable"), dict):
                 bdict = meta["billable"]
                 return BillableToolSpec(
-                    fee=float(bdict.get("fee", 0.0)),
+                    fee=_safe_fee_float(bdict.get("fee"), 0.0),
                     fee_fn=bdict.get("fee_fn"),
-                    provider=str(bdict.get("provider", "custom_tool")),
-                    tool_name=getattr(tool, "name", None),
+                    provider=str(bdict.get("provider") or "custom_tool"),
+                    tool_name=clean_tool_name,
                     charge_on_error=bool(bdict.get("charge_on_error", False)),
                 )
 
@@ -128,15 +157,28 @@ def billable(
             charge_on_error=charge_on_error,
         )(target_fn)
 
-    numeric_fee = float(fee) if fee is not None else 0.0
+    numeric_fee = _safe_fee_float(fee, 0.0)
 
     def _decorator(target: Any) -> Any:
-        resolved_name = (tool_name or getattr(target, "name", None) or getattr(target, "__name__", "tool")).strip()
+        explicit_name = tool_name.strip() if isinstance(tool_name, str) and tool_name.strip() else None
+        target_name_attr = getattr(target, "name", None)
+        attr_name = target_name_attr.strip() if isinstance(target_name_attr, str) and target_name_attr.strip() else None
+        fallback_fn_name = str(getattr(target, "__name__", "tool") or "tool").strip()
+
+        # When decorating a class without an explicit tool_name or string .name, leave spec.tool_name=None
+        # so runtime instances resolve `tool.name` rather than freezing the Python class name.
+        if isinstance(target, type) and explicit_name is None and attr_name is None:
+            resolved_spec_name: str | None = None
+            reg_name = fallback_fn_name
+        else:
+            resolved_spec_name = explicit_name or attr_name or fallback_fn_name
+            reg_name = resolved_spec_name
+
         spec = BillableToolSpec(
             fee=numeric_fee,
             fee_fn=fee_fn,
             provider=provider,
-            tool_name=resolved_name,
+            tool_name=resolved_spec_name,
             charge_on_error=charge_on_error,
         )
         setattr(target, "__finops_billing__", spec)
@@ -145,8 +187,8 @@ def billable(
         try:
             from .tracker import CostTracker
 
-            if numeric_fee > 0:
-                CostTracker.register_tool_rate(resolved_name.lower(), numeric_fee)
+            if numeric_fee > 0 and reg_name:
+                CostTracker.register_tool_rate(reg_name.lower(), numeric_fee)
         except Exception:
             pass
 

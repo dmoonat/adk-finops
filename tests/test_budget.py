@@ -145,8 +145,24 @@ async def test_plugin_budget_downgrade():
     inv_ctx = MagicMock()
     inv_ctx.session.id = sess_id
     inv_ctx.invocation_id = "downgrade_turn"
+    inv_ctx.agent.name = "main_agent"
     inv_ctx.agent.model = "gemini-2.5-pro"
 
     await plugin.before_run_callback(invocation_context=inv_ctx)
-    # Agent model should be downgraded to gemini-2.5-flash!
-    assert inv_ctx.agent.model == "gemini-2.5-flash"
+    # Shared agent.model singleton must stay untouched while outgoing llm_request.model is downgraded!
+    assert inv_ctx.agent.model == "gemini-2.5-pro"
+
+    cb_ctx = MagicMock()
+    cb_ctx.session.id = sess_id
+    cb_ctx.invocation_id = "downgrade_turn"
+    cb_ctx.agent = inv_ctx.agent
+    llm_req = MagicMock()
+    llm_req.model = "gemini-2.5-pro"
+    llm_req.contents = []
+    llm_req.config = None
+    llm_req.tools_dict = {}
+    llm_req.cacheable_contents_token_count = 0
+
+    await plugin.before_model_callback(callback_context=cb_ctx, llm_request=llm_req)
+    assert llm_req.model == "gemini-2.5-flash"
+    assert inv_ctx.agent.model == "gemini-2.5-pro"

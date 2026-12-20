@@ -14,6 +14,8 @@
 
 """Unit tests for v0.8.0 Pre-Flight Budget Guards (before_model_callback & estimator)."""
 
+from __future__ import annotations
+
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -128,10 +130,11 @@ def test_preflight_budget_guard_downgrades_model_in_place():
         plugin.before_model_callback(callback_context=ctx, llm_request=llm_req)
     )
 
-    # Should allow request to proceed (response is None) after mutating llm_req.model in-place
+    # Should allow request to proceed (response is None) after mutating llm_req.model in-place,
+    # while preserving the shared ctx.agent.model singleton for other sessions/turns!
     assert response is None
     assert llm_req.model == "gemini-2.5-flash"
-    assert ctx.agent.model == "gemini-2.5-flash"
+    assert ctx.agent.model == "gemini-2.5-pro"
 
     summary = CostTracker.get_summary("turn_dg_1", "sess_dg_1", pop=False)
     assert summary is not None

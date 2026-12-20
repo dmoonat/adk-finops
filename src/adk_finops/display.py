@@ -32,6 +32,7 @@ from typing import Any
 try:
     from rich.box import ROUNDED, SIMPLE
     from rich.console import Console, Group
+    from rich.markup import escape as _escape_markup
     from rich.panel import Panel
     from rich.table import Table
     from rich.text import Text
@@ -39,6 +40,11 @@ try:
     HAS_RICH = True
 except ImportError:
     HAS_RICH = False
+    Console = Any  # type: ignore[misc,assignment]
+    Panel = Any  # type: ignore[misc,assignment]
+
+    def _escape_markup(val: str) -> str:
+        return val
 
 
 def _format_tokens(num: int) -> str:
@@ -200,17 +206,17 @@ def render_rich_summary(
     task_status = sess_info.get("status") or summary.get("status")
     is_failure = sess_info.get("is_failure") or summary.get("is_failure", False)
     task_error = sess_info.get("error") or summary.get("error")
-    if task_status:
+    if task_status and (is_failure or str(task_status).strip().lower() != "pending"):
         status_text = Text()
         if is_failure:
             status_text.append(" ❌ TASK OUTCOME: ", style="bold red")
-            status_text.append(f"FAILED ({task_status.upper()})", style="bold underline red")
+            status_text.append(f"FAILED ({str(task_status).upper()})", style="bold underline red")
             status_text.append(f" | 💸 Wasted Spend: {_format_usd(sess_info.get('total_cost_usd', 0.0))}", style="bold red")
             if task_error:
                 status_text.append(f" ({task_error})", style="italic red")
         else:
             status_text.append(" ✅ TASK OUTCOME: ", style="bold green")
-            status_text.append(f"SUCCESS", style="bold underline green")
+            status_text.append("SUCCESS", style="bold underline green")
             status_text.append(f" | 💰 Effective Spend: {_format_usd(sess_info.get('total_cost_usd', 0.0))}", style="green")
         render_items.append(status_text)
 
@@ -274,7 +280,7 @@ def render_rich_summary(
             th_tok = m_data.get("thoughts_tokens", 0)
             out_str = f"{_format_tokens(out_tok)} ({th_tok} th)" if th_tok > 0 else _format_tokens(out_tok)
             model_table.add_row(
-                m_name,
+                _escape_markup(str(m_name)),
                 str(m_data.get("calls", 0)),
                 f"{prompt_tok} / {out_str}",
                 _format_usd(m_data.get("total_cost_usd", 0.0)),
@@ -294,9 +300,12 @@ def render_rich_summary(
         agent_table.add_column("Total Cost", justify="right", style="bold yellow", no_wrap=True)
 
         for a_name, a_data in agents.items():
+            llm_c = int(a_data.get("calls", 0) or 0)
+            tool_c = int(a_data.get("tool_calls", 0) or 0)
+            calls_label = str(llm_c) if (llm_c > 0 or tool_c == 0) else f"0 (+{tool_c}t)"
             agent_table.add_row(
-                f"🤖 {a_name}",
-                str(a_data.get("calls", 0)),
+                f"🤖 {_escape_markup(str(a_name))}",
+                calls_label,
                 _format_tokens(a_data.get("total_tokens", 0)),
                 _format_usd(a_data.get("llm_cost_usd", 0.0)),
                 _format_usd(a_data.get("tool_cost_usd", 0.0)),
@@ -315,8 +324,8 @@ def render_rich_summary(
 
         for a_name, t_name, t_calls, t_cost in tool_rows:
             tool_table.add_row(
-                f"🤖 {a_name}",
-                f"🔧 {t_name}",
+                f"🤖 {_escape_markup(str(a_name))}",
+                f"🔧 {_escape_markup(str(t_name))}",
                 str(t_calls),
                 _format_usd(t_cost),
             )
@@ -486,6 +495,66 @@ def render_task_efficiency_table(metrics: dict[str, Any], console: Console | Non
     return panel
 
 
+def _visual_width(text: str) -> int:
+    """Computes terminal display column width accounting for wide emojis and zero-width variation selectors."""
+    import unicodedata
+
+    vis_len = 0
+    for ch in text:
+        if unicodedata.combining(ch) or ord(ch) == 0xFE0F:
+            continue
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            vis_len += 2
+        else:
+            vis_len += 1
+    return vis_len
+
+
+def _pad_box_line(text: str, width: int = 76) -> str:
+    """Formats a single line inside a `width`-column Unicode box, accounting for wide emoji cells."""
+    import unicodedata
+
+    inner_width = width - 4  # "│  " (3) + inner_width + "│" (1) == width
+    vis_len = 0
+    clipped_chars: list[str] = []
+    for ch in text:
+        if unicodedata.combining(ch) or ord(ch) == 0xFE0F:
+            w = 0
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            w = 2
+        else:
+            w = 1
+        if vis_len + w > inner_width:
+            break
+        clipped_chars.append(ch)
+        vis_len += w
+    pad = max(0, inner_width - vis_len)
+    return f"│  {''.join(clipped_chars)}{' ' * pad}│"
+
+
+def _render_plain_box(title: str, rows: list[str | None], min_width: int = 76) -> str:
+    """Renders a dynamically-sized, column-aligned Unicode box that never truncates content lines."""
+    max_content = max([_visual_width(title)] + [_visual_width(r) for r in rows if r is not None])
+    width = max(min_width, max_content + 5)  # "│  " + content + " │" -> at least 1 trailing space
+    inner_width = width - 4
+    title_vis = _visual_width(title)
+    left_pad = max(0, (inner_width - title_vis) // 2)
+    centered_title = (" " * left_pad) + title
+
+    out: list[str] = [
+        "╭" + "─" * (width - 2) + "╮",
+        _pad_box_line(centered_title, width),
+        "├" + "─" * (width - 2) + "┤",
+    ]
+    for r in rows:
+        if r is None:
+            out.append("├" + "─" * (width - 2) + "┤")
+        else:
+            out.append(_pad_box_line(r, width))
+    out.append("╰" + "─" * (width - 2) + "╯")
+    return "\n".join(out)
+
+
 def format_plain_summary_box(
     summary: dict[str, Any],
     show_optimization_insights: bool | None = None,
@@ -497,11 +566,7 @@ def format_plain_summary_box(
     turn_info = summary.get("turn", {})
     budget_info = summary.get("budget", sess_info.get("budget", {}))
 
-    lines: list[str] = []
-    width = 76
-    lines.append("╭" + "─" * (width - 2) + "╮")
-    lines.append(f"│ {'💸 ADK FinOps Cost Summary':^{width - 4}} │")
-    lines.append("├" + "─" * (width - 2) + "┤")
+    rows: list[str | None] = []
 
     # Metrics
     turn_cost = turn_info.get("total_cost_usd", 0.0)
@@ -509,151 +574,162 @@ def format_plain_summary_box(
     sess_cost = sess_info.get("total_cost_usd", 0.0)
     sess_tok = sess_info.get("total_tokens", 0)
 
-    lines.append(f"│  Turn Cost:    {_format_usd(turn_cost):<12}  (Tokens: {_format_tokens(turn_tok):<8} | Calls: {turn_info.get('total_calls', 0)}){' ' * 16}│")
-    lines.append(f"│  Session Cost: {_format_usd(sess_cost):<12}  (Tokens: {_format_tokens(sess_tok):<8} | Calls: {sess_info.get('total_calls', 0)}){' ' * 16}│")
+    rows.append(
+        f"Turn Cost:    {_format_usd(turn_cost):<12}  (Tokens: {_format_tokens(turn_tok):<8} | Calls: {turn_info.get('total_calls', 0)})"
+    )
+    rows.append(
+        f"Session Cost: {_format_usd(sess_cost):<12}  (Tokens: {_format_tokens(sess_tok):<8} | Calls: {sess_info.get('total_calls', 0)})"
+    )
 
     # Task Outcome
     task_status = sess_info.get("status") or summary.get("status")
     is_failure = sess_info.get("is_failure") or summary.get("is_failure", False)
     task_error = sess_info.get("error") or summary.get("error")
-    if task_status:
+    if task_status and (is_failure or str(task_status).strip().lower() != "pending"):
         if is_failure:
-            lines.append(f"│  ❌ TASK FAILED (WASTED SPEND): {_format_usd(sess_cost)} wasted{' ' * 20}│")
+            rows.append(f"❌ TASK FAILED (WASTED SPEND): {_format_usd(sess_cost)} wasted")
             if task_error:
-                err_line = f"   Reason: {task_error}"[:72]
-                lines.append(f"│  {err_line:<72}│")
+                rows.append(f"   Reason: {task_error}")
         else:
-            lines.append(f"│  ✅ TASK STATUS: SUCCESS ({_format_usd(sess_cost)} spent){' ' * 28}│")
+            rows.append(f"✅ TASK STATUS: SUCCESS ({_format_usd(sess_cost)} spent)")
 
     # Savings
     savings = sess_info.get("savings_usd", 0.0)
     if savings > 0:
         pct = sess_info.get("savings_pct", 0.0)
-        lines.append(f"│  💰 Caching Savings: {_format_usd(savings)} ({pct:.1f}% saved via Context Caching){' ' * 12}│")
+        rows.append(f"💰 Caching Savings: {_format_usd(savings)} ({pct:.1f}% saved via Context Caching)")
 
     # Latency & Throughput
     sess_lat_ms = float(sess_info.get("latency_ms", 0.0) or 0.0)
     llm_lat_ms = float(sess_info.get("llm_latency_ms", 0.0) or 0.0)
+    tool_lat_ms = float(sess_info.get("tool_latency_ms", 0.0) or 0.0)
     out_tps = float(sess_info.get("output_tokens_per_sec", 0.0) or 0.0)
     avg_ttft = float(sess_info.get("avg_ttft_ms", sess_info.get("ttft_ms", 0.0)) or 0.0)
-    if sess_lat_ms > 0 or llm_lat_ms > 0:
+    if sess_lat_ms > 0 or llm_lat_ms > 0 or tool_lat_ms > 0:
         p_parts = [f"Wall: {_format_latency(sess_lat_ms)}"] if sess_lat_ms > 0 else []
         if llm_lat_ms > 0:
             p_parts.append(f"LLM: {_format_latency(llm_lat_ms)}")
         if avg_ttft > 0:
             p_parts.append(f"TTFT: {_format_latency(avg_ttft)}")
+        if tool_lat_ms > 0:
+            p_parts.append(f"Tools: {_format_latency(tool_lat_ms)}")
         if out_tps > 0:
             p_parts.append(f"Out: {_format_tps(out_tps)}")
-        perf_line = "⚡ Perf: " + " | ".join(p_parts)
-        lines.append(f"│  {perf_line[:72]:<72}│")
+        rows.append("⚡ Perf: " + " | ".join(p_parts))
 
-    # Budget
+    # Budget & Pre-Flight Guard
     if budget_info and budget_info.get("budget_limit_usd"):
         b_limit = budget_info["budget_limit_usd"]
         b_curr = budget_info.get("current_cost_usd", sess_cost)
         b_pct = budget_info.get("utilization_pct", 0.0)
         tag = "⚠️ EXCEEDED" if budget_info.get("exceeded") else "🛡️ Active"
-        lines.append(f"│  Budget Guard: {tag} ({_format_usd(b_curr)} / {_format_usd(b_limit)} - {b_pct:.1f}%){' ' * 14}│")
+        rows.append(f"Budget Guard: {tag} ({_format_usd(b_curr)} / {_format_usd(b_limit)} - {b_pct:.1f}%)")
+
+    pf_blocks = int(sess_info.get("preflight_blocks_count", 0) or 0)
+    pf_downgrades = int(sess_info.get("preflight_downgrades_count", 0) or 0)
+    pf_avoided_usd = float(sess_info.get("preflight_avoided_cost_usd", 0.0) or 0.0)
+    pf_avoided_tok = int(sess_info.get("preflight_avoided_tokens", 0) or 0)
+    if pf_blocks > 0 or pf_downgrades > 0:
+        actions_parts = []
+        if pf_blocks > 0:
+            actions_parts.append(f"{pf_blocks} blocked")
+        if pf_downgrades > 0:
+            actions_parts.append(f"{pf_downgrades} downgraded")
+        rows.append(
+            f"🛑 Pre-Flight Guard: {', '.join(actions_parts)} | Avoided {_format_usd(pf_avoided_usd)} ({_format_tokens(pf_avoided_tok)} tok)"
+        )
 
     # Agents
     agents = sess_info.get("breakdown_by_agent", {})
     if agents:
-        lines.append("├" + "─" * (width - 2) + "┤")
-        lines.append(f"│  {'Agents Breakdown:':<72}│")
+        rows.append(None)
+        rows.append("Agents Breakdown:")
         for a_name, a_data in agents.items():
             a_cost = _format_usd(a_data.get("total_cost_usd", 0.0))
             a_tok = _format_tokens(a_data.get("total_tokens", 0))
-            line_content = f"   • {a_name}: {a_cost} ({a_tok} tokens, {a_data.get('calls', 0)} calls)"
-            lines.append(f"│  {line_content:<72}│")
+            llm_c = int(a_data.get("calls", 0) or 0)
+            tool_c = int(a_data.get("tool_calls", 0) or 0)
+            calls_str = f"{llm_c} calls" if (llm_c > 0 or tool_c == 0) else f"0 LLM, {tool_c} tool calls"
+            rows.append(f"   • {a_name}: {a_cost} ({a_tok} tokens, {calls_str})")
 
     # Models
     models = sess_info.get("breakdown_by_model", {})
     if models:
-        lines.append("├" + "─" * (width - 2) + "┤")
-        lines.append(f"│  {'Models Breakdown:':<72}│")
+        rows.append(None)
+        rows.append("Models Breakdown:")
         for m_name, m_data in models.items():
             m_cost = _format_usd(m_data.get("total_cost_usd", 0.0))
             m_tok = _format_tokens(m_data.get("prompt_tokens", 0) + m_data.get("completion_tokens", 0) + m_data.get("thoughts_tokens", 0))
-            line_content = f"   • {m_name}: {m_cost} ({m_tok} tokens, {m_data.get('calls', 0)} calls)"
-            lines.append(f"│  {line_content:<72}│")
+            rows.append(f"   • {m_name}: {m_cost} ({m_tok} tokens, {m_data.get('calls', 0)} calls)")
 
     # Tools
     tool_rows = _extract_tool_breakdown_rows(sess_info)
     if tool_rows:
-        lines.append("├" + "─" * (width - 2) + "┤")
-        lines.append(f"│  {'Tools Breakdown (Agent -> Tool -> Calls -> Cost):':<72}│")
+        rows.append(None)
+        rows.append("Tools Breakdown (Agent -> Tool -> Calls -> Cost):")
         for a_name, t_name, t_calls, t_cost in tool_rows:
-            line_content = f"   • {a_name} -> {t_name}: {t_calls} call(s) ({_format_usd(t_cost)})"
-            lines.append(f"│  {line_content:<72}│")
+            rows.append(f"   • {a_name} -> {t_name}: {t_calls} call(s) ({_format_usd(t_cost)})")
 
     # Automated FinOps Optimization Advisor
     insights, pot_usd, pot_pct = _resolve_optimization_insights(summary, show_optimization_insights)
     if insights:
-        lines.append("├" + "─" * (width - 2) + "┤")
+        rows.append(None)
         header_txt = (
             f"💡 Optimization Insights (Est. Savings: {_format_usd(pot_usd)} | {pot_pct:.1f}% cut)"
             if pot_usd > 0
             else "💡 Optimization Insights:"
         )
-        lines.append(f"│  {header_txt:<70}│")
+        rows.append(header_txt)
         for item in insights:
             msg = f"• {item.get('message', '')}"
             for wrapped in textwrap.wrap(msg, width=70, subsequent_indent="  "):
-                lines.append(f"│  {wrapped:<72}│")
+                rows.append(wrapped)
         disc_msg = "ℹ️ Disclaimer: Deterministic hints only; validate with use-case, eval data & business requirements."
         for wrapped in textwrap.wrap(disc_msg, width=70, subsequent_indent="   "):
-            lines.append(f"│  {wrapped:<72}│")
+            rows.append(wrapped)
 
-    lines.append("╰" + "─" * (width - 2) + "╯")
-    return "\n".join(lines)
+    return _render_plain_box("💸 ADK FinOps Cost Summary", rows, min_width=76)
 
 
 def format_plain_task_efficiency(metrics: dict[str, Any]) -> str:
     """Pure-Python Unicode box fallback for Task Efficiency Analysis."""
-    lines: list[str] = []
-    width = 76
-    lines.append("╭" + "─" * (width - 2) + "╮")
-    lines.append(f"│ {'📊 FinOps Task Efficiency & Wasted Spend Analysis':^{width - 4}} │")
-    lines.append("├" + "─" * (width - 2) + "┤")
+    rows: list[str | None] = []
 
     succ_count = metrics.get("successful_tasks", 0)
     fail_count = metrics.get("failed_tasks", 0)
     total_tasks = metrics.get("total_tasks", 0)
     fail_rate = (fail_count / total_tasks * 100) if total_tasks > 0 else 0.0
 
-    lines.append(f"│  Tasks:        Successful: {succ_count:<4} | Failed: {fail_count:<4} | Total: {total_tasks} ({fail_rate:.1f}% fail){' ' * 6}│")
+    rows.append(f"Tasks:        Successful: {succ_count:<4} | Failed: {fail_count:<4} | Total: {total_tasks} ({fail_rate:.1f}% fail)")
 
     succ_spend = metrics.get("successful_spend_usd", 0.0)
     wasted_spend = metrics.get("wasted_spend_usd", 0.0)
-    total_spend = metrics.get("total_spend_usd", 0.0)
     wasted_pct = metrics.get("wasted_spend_pct", 0.0)
 
-    lines.append(f"│  Total Spend:  Success: {_format_usd(succ_spend):<10} | Wasted: {_format_usd(wasted_spend):<10} ({wasted_pct:.1f}% wasted){' ' * 5}│")
+    rows.append(f"Total Spend:  Success: {_format_usd(succ_spend):<10} | Wasted: {_format_usd(wasted_spend):<10} ({wasted_pct:.1f}% wasted)")
 
     avg_succ = metrics.get("avg_successful_spend_usd", 0.0)
     avg_wasted = metrics.get("avg_wasted_spend_usd", 0.0)
     ratio_str = f"{avg_wasted / avg_succ:.1f}x" if avg_succ > 0 and avg_wasted > 0 else "—"
 
-    lines.append(f"│  Avg / Task:   Success: {_format_usd(avg_succ):<10} | Wasted: {_format_usd(avg_wasted):<10} (Wasted is {ratio_str}){' ' * 4}│")
+    rows.append(f"Avg / Task:   Success: {_format_usd(avg_succ):<10} | Wasted: {_format_usd(avg_wasted):<10} (Wasted is {ratio_str})")
 
     succ_tok = metrics.get("successful_tokens", 0)
     wasted_tok = metrics.get("wasted_tokens", 0)
-    lines.append(f"│  Tokens:       Success: {_format_tokens(succ_tok):<10} | Wasted: {_format_tokens(wasted_tok):<10}{' ' * 20}│")
+    rows.append(f"Tokens:       Success: {_format_tokens(succ_tok):<10} | Wasted: {_format_tokens(wasted_tok):<10}")
 
-    lines.append("├" + "─" * (width - 2) + "┤")
+    rows.append(None)
     if wasted_spend > 0:
-        lines.append(f"│  ⚠️ Capital Loss: {_format_usd(wasted_spend)} ({wasted_pct:.1f}% of total spend) burned on failed tasks{' ' * 4}│")
+        rows.append(f"⚠️ Capital Loss: {_format_usd(wasted_spend)} ({wasted_pct:.1f}% of total spend) burned on failed tasks")
         b_limit = metrics.get("budget_limit_usd")
         if b_limit:
             w_b_pct = metrics.get("wasted_of_budget_limit_pct", 0.0)
             u_pct = metrics.get("budget_utilization_pct", 0.0)
-            b_line = f"   Budget Context: Waste is {w_b_pct:.2f}% of {_format_usd(b_limit)} limit ({u_pct:.1f}% used)"
-            lines.append(f"│  {b_line:<72}│")
+            rows.append(f"   Budget Context: Waste is {w_b_pct:.2f}% of {_format_usd(b_limit)} limit ({u_pct:.1f}% used)")
     else:
-        lines.append(f"│  ✨ 100% Capital Efficiency: No wasted spend recorded.{' ' * 19}│")
+        rows.append("✨ 100% Capital Efficiency: No wasted spend recorded.")
 
-    lines.append("╰" + "─" * (width - 2) + "╯")
-    return "\n".join(lines)
+    return _render_plain_box("📊 FinOps Task Efficiency & Wasted Spend Analysis", rows, min_width=76)
 
 
 def format_summary_box(

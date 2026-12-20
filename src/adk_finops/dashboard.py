@@ -28,6 +28,7 @@ Can be launched either:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import csv
 from datetime import datetime, timezone
 import json
@@ -35,6 +36,7 @@ import logging
 import os
 from pathlib import Path
 import socket
+import sys
 import threading
 import time
 from typing import Any
@@ -42,25 +44,37 @@ from typing import Any
 from collections import OrderedDict
 import hmac
 
+from ._version import __version__
 from .exporters.bigquery import validate_bq_table_id
 from .tracker import CostTracker
 
 logger = logging.getLogger("adk_finops.dashboard")
 
-_BQ_CACHE: dict[str, Any] = {"timestamp": 0.0, "rows": [], "error": None}
+_BQ_CACHE: dict[str, dict[str, Any]] = {}
+_BQ_CACHE_LOCK = threading.Lock()
 _BQ_CACHE_TTL_SEC = 15.0
 MAX_INGESTED_ROWS = 5_000
 MAX_INGEST_BATCH_ROWS = 250
+MAX_INGEST_BODY_BYTES = 5 * 1024 * 1024  # 5 MB ceiling for POST /api/ingest
 _INGESTED_ROWS: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _INGESTED_ROWS_LOCK = threading.Lock()
 _DASHBOARD_THREAD: threading.Thread | None = None
 _DASHBOARD_URL: str | None = None
 
 
+def _row_dedup_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    """Builds a collision-free deduplication key across session/turn scopes and standalone multi-model slices."""
+    scope = str(row.get("scope") or "session").lower()
+    turn_part = str(row.get("turn_id") or "") if scope == "turn" else ""
+    ag_part = row.get("agent_name") or "__ALL__"
+    model_part = str(row.get("model_name") or "") if ag_part == "default_agent" else ""
+    return (str(row.get("session_id") or "default_session"), scope, turn_part, ag_part, model_part)
+
+
 def ingest_row_in_memory(raw: dict[str, Any], source: str = "http_ingest") -> dict[str, Any]:
     """Thread-safely normalizes and inserts a row into _INGESTED_ROWS with LRU eviction."""
     row = _normalize_row(raw, source=source)
-    key = (row["session_id"], row["scope"], row["agent_name"] or "__ALL__")
+    key = _row_dedup_key(row)
     with _INGESTED_ROWS_LOCK:
         if key in _INGESTED_ROWS:
             _INGESTED_ROWS.move_to_end(key)
@@ -137,6 +151,18 @@ def _normalize_row(raw: dict[str, Any], source: str = "local") -> dict[str, Any]
         except Exception:
             breakdown_by_agent = {}
 
+    breakdown_by_model_raw = raw.get("breakdown_by_model")
+    breakdown_by_model: dict[str, Any] = {}
+    if isinstance(breakdown_by_model_raw, dict):
+        breakdown_by_model = breakdown_by_model_raw
+    elif isinstance(breakdown_by_model_raw, str) and breakdown_by_model_raw.strip():
+        try:
+            parsed_bbm = json.loads(breakdown_by_model_raw)
+            if isinstance(parsed_bbm, dict):
+                breakdown_by_model = parsed_bbm
+        except Exception:
+            breakdown_by_model = {}
+
     breakdown_by_tool_raw = raw.get("breakdown_by_tool")
     breakdown_by_tool: dict[str, Any] = {}
     if isinstance(breakdown_by_tool_raw, dict):
@@ -188,6 +214,7 @@ def _normalize_row(raw: dict[str, Any], source: str = "local") -> dict[str, Any]
         "budget_limit_usd": _to_float(raw.get("budget_limit_usd")) if raw.get("budget_limit_usd") not in (None, "") else None,
         "budget_utilization_pct": _to_float(raw.get("budget_utilization_pct")) if raw.get("budget_utilization_pct") not in (None, "") else None,
         "budget_exceeded": str(raw.get("budget_exceeded", "")).lower() in ("true", "1") if isinstance(raw.get("budget_exceeded"), str) else bool(raw.get("budget_exceeded", False)),
+        "breakdown_by_model": breakdown_by_model,
         "breakdown_by_tool": breakdown_by_tool,
         "_breakdown_by_agent_keys": list(breakdown_by_agent.keys()) if breakdown_by_agent else [],
         "source": source,
@@ -196,15 +223,17 @@ def _normalize_row(raw: dict[str, Any], source: str = "local") -> dict[str, Any]
 
 def _enrich_hierarchy(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Infers and enriches Root (Parent) Agent -> Sub-Agent hierarchy across all session rows."""
-    by_session_scope: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    by_session_scope: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for r in rows:
-        key = (r.get("session_id") or "default_session", r.get("scope") or "session")
+        sc = r.get("scope") or "session"
+        t_part = (r.get("turn_id") or "") if sc == "turn" else ""
+        key = (r.get("session_id") or "default_session", sc, t_part)
         by_session_scope.setdefault(key, []).append(r)
 
     root_keywords = ("coordinator", "root", "orchestrator", "supervisor", "router", "manager", "lead", "main", "planner")
     enriched: list[dict[str, Any]] = []
 
-    for (sess_id, scope), group in by_session_scope.items():
+    for (sess_id, scope, _), group in by_session_scope.items():
         session_root: str | None = None
         # 1. Explicit root_agent_name from any row in the group
         for r in group:
@@ -266,6 +295,15 @@ def _enrich_hierarchy(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # Synthesize overall parent rollup row if only per-agent rows were present
         if not has_rollup and group:
             first = group[0]
+            sum_gross = round(sum(r.get("gross_cost_usd", 0.0) for r in group), 7)
+            sum_sav = round(sum(r.get("savings_usd", 0.0) for r in group), 7)
+            sum_llm_lat = round(sum(r.get("llm_latency_ms", 0.0) for r in group), 2)
+            sum_tool_lat = round(sum(r.get("tool_latency_ms", 0.0) for r in group), 2)
+            sum_lat = round(max(sum(r.get("latency_ms", 0.0) for r in group), sum_llm_lat + sum_tool_lat), 2)
+            sum_comp = sum(r.get("completion_tokens", 0) for r in group)
+            sum_th = sum(r.get("thoughts_tokens", 0) for r in group)
+            sum_tot_tok = sum(r.get("total_tokens", 0) for r in group)
+            ttfts = [float(r.get("ttft_ms", 0.0)) for r in group if float(r.get("ttft_ms", 0.0) or 0.0) > 0]
             synth = {
                 "timestamp": max(r.get("timestamp", "") for r in group),
                 "session_id": sess_id,
@@ -280,20 +318,27 @@ def _enrich_hierarchy(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "is_failure": any(r.get("is_failure") for r in group),
                 "error": next((r.get("error") for r in group if r.get("error")), None),
                 "prompt_tokens": sum(r.get("prompt_tokens", 0) for r in group),
-                "completion_tokens": sum(r.get("completion_tokens", 0) for r in group),
-                "thoughts_tokens": sum(r.get("thoughts_tokens", 0) for r in group),
+                "completion_tokens": sum_comp,
+                "thoughts_tokens": sum_th,
                 "cached_tokens": sum(r.get("cached_tokens", 0) for r in group),
-                "total_tokens": sum(r.get("total_tokens", 0) for r in group),
+                "total_tokens": sum_tot_tok,
                 "llm_cost_usd": round(sum(r.get("llm_cost_usd", 0.0) for r in group), 7),
                 "tool_cost_usd": round(sum(r.get("tool_cost_usd", 0.0) for r in group), 7),
                 "total_cost_usd": round(sum(r.get("total_cost_usd", 0.0) for r in group), 7),
-                "gross_cost_usd": round(sum(r.get("gross_cost_usd", 0.0) for r in group), 7),
-                "savings_usd": round(sum(r.get("savings_usd", 0.0) for r in group), 7),
-                "savings_pct": 0.0,
+                "gross_cost_usd": sum_gross,
+                "savings_usd": sum_sav,
+                "savings_pct": round((sum_sav / sum_gross) * 100.0, 1) if sum_gross > 0 else 0.0,
                 "tool_calls_count": sum(r.get("tool_calls_count", 0) for r in group),
+                "latency_ms": sum_lat,
+                "llm_latency_ms": sum_llm_lat,
+                "tool_latency_ms": sum_tool_lat,
+                "ttft_ms": round(sum(ttfts) / len(ttfts), 2) if ttfts else 0.0,
+                "output_tokens_per_sec": round((sum_comp + sum_th) / (sum_llm_lat / 1000.0), 2) if sum_llm_lat > 0 else 0.0,
+                "total_tokens_per_sec": round(sum_tot_tok / (sum_llm_lat / 1000.0), 2) if sum_llm_lat > 0 else 0.0,
                 "budget_limit_usd": first.get("budget_limit_usd"),
                 "budget_utilization_pct": first.get("budget_utilization_pct"),
                 "budget_exceeded": any(r.get("budget_exceeded") for r in group),
+                "breakdown_by_model": {},
                 "breakdown_by_tool": merged_tool_bd,
                 "source": first.get("source", "synthesized"),
             }
@@ -326,8 +371,7 @@ def collect_telemetry_rows(
                         if not line.strip():
                             continue
                         row = _normalize_row(json.loads(line), source=src_label)
-                        key = (row["session_id"], row["scope"], row["agent_name"] or "__ALL__")
-                        deduped[key] = row
+                        deduped[_row_dedup_key(row)] = row
                     if "local_jsonl" not in sources_found:
                         sources_found.append("local_jsonl")
                 except Exception as e:
@@ -338,7 +382,7 @@ def collect_telemetry_rows(
                     with cf.open("r", encoding="utf-8", newline="") as f:
                         for raw_row in csv.DictReader(f):
                             row = _normalize_row(raw_row, source=f"csv:{cf.parent.name}/{cf.name}")
-                            key = (row["session_id"], row["scope"], row["agent_name"] or "__ALL__")
+                            key = _row_dedup_key(row)
                             if key not in deduped:
                                 deduped[key] = row
                     if "local_csv" not in sources_found:
@@ -354,41 +398,54 @@ def collect_telemetry_rows(
         if "http_ingest" not in sources_found:
             sources_found.append("http_ingest")
 
-    # 2. Read live in-memory CostTracker sessions (real-time mid-run state)
+    # 2. Read live in-memory CostTracker sessions (real-time mid-run state, skipping ephemeral turn entries)
     try:
-        active_sessions = getattr(CostTracker, "_active_runs", None) or getattr(CostTracker, "_sessions", {})
-        for sess_id in list(active_sessions.keys()):
-            summary = CostTracker.get_summary(run_id=sess_id, session_id=sess_id, pop=False)
+        with CostTracker._lock:
+            active_runs = getattr(CostTracker, "_active_runs", None) or getattr(CostTracker, "_sessions", {})
+            session_ids = [
+                sid
+                for sid, rdict in active_runs.items()
+                if not (isinstance(rdict, dict) and rdict.get("scope") == "turn")
+            ]
+        for sess_id in session_ids:
+            summary = CostTracker.get_summary(session_id=sess_id, pop=False)
             if not summary:
                 continue
-            sess_info = summary.get("session", summary)
+            sess_info = dict(summary.get("session", summary))
+            sess_info.pop("scope", None)
             budget_info = summary.get("budget", {})
             models_used = list(sess_info.get("breakdown_by_model", {}).keys())
             scope_model = models_used[0] if len(models_used) == 1 else None
             sess_root = sess_info.get("root_agent_name")
+            raw_status = sess_info.get("status", "pending")
+            norm_mem_status = "success" if raw_status == "pending" else raw_status
             agg_row = _normalize_row(
                 {
+                    **sess_info,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                     "session_id": sess_id,
                     "scope": "session",
                     "agent_name": None,
                     "root_agent_name": sess_root,
                     "model_name": scope_model,
-                    "status": sess_info.get("status", "pending"),
+                    "status": norm_mem_status,
                     "is_failure": sess_info.get("is_failure", False),
                     "error": sess_info.get("error"),
-                    **sess_info,
                     "budget_limit_usd": budget_info.get("budget_limit_usd"),
                     "budget_utilization_pct": budget_info.get("utilization_pct"),
                     "budget_exceeded": budget_info.get("exceeded", False),
                 },
                 source="live_memory",
             )
-            deduped[(sess_id, "session", "__ALL__")] = agg_row
+            deduped[_row_dedup_key(agg_row)] = agg_row
 
-            for a_name, a_data in sess_info.get("breakdown_by_agent", {}).items():
+            agent_bd_mem = sess_info.get("breakdown_by_agent", {})
+            for a_name, a_data in agent_bd_mem.items():
+                a_copy = dict(a_data)
+                a_copy.pop("scope", None)
                 agent_row = _normalize_row(
                     {
+                        **a_copy,
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                         "session_id": sess_id,
                         "scope": "session",
@@ -396,79 +453,165 @@ def collect_telemetry_rows(
                         "root_agent_name": a_data.get("root_agent_name") or sess_root,
                         "parent_agent_name": a_data.get("parent_agent_name"),
                         "model_name": a_data.get("model_name"),
-                        "status": sess_info.get("status", "pending"),
+                        "status": norm_mem_status,
                         "is_failure": sess_info.get("is_failure", False),
                         "error": sess_info.get("error"),
-                        **a_data,
                     },
                     source="live_memory",
                 )
-                deduped[(sess_id, "session", a_name)] = agent_row
+                deduped[_row_dedup_key(agent_row)] = agent_row
+
+            if not agent_bd_mem and len(models_used) > 1:
+                fallback_agent = sess_root or "default_agent"
+                st_tool_cost = float(sess_info.get("tool_cost_usd", 0.0) or 0.0)
+                st_tool_calls = int(sess_info.get("total_tool_calls", 0) or 0)
+                st_tool_lat = float(sess_info.get("tool_latency_ms", 0.0) or 0.0)
+                raw_mem_tools = sess_info.get("breakdown_by_tool")
+                rekeyed_mem_tools: dict[str, Any] = {}
+                if isinstance(raw_mem_tools, dict) and raw_mem_tools:
+                    merged_tm: dict[str, dict[str, Any]] = {}
+                    for _, t_map in raw_mem_tools.items():
+                        if isinstance(t_map, dict):
+                            for t_k, t_v in t_map.items():
+                                if isinstance(t_v, dict):
+                                    cur_t = merged_tm.setdefault(t_k, {"calls": 0, "total_cost_usd": 0.0})
+                                    cur_t["calls"] += int(t_v.get("calls", 0) or 0)
+                                    cur_t["total_cost_usd"] = round(
+                                        cur_t["total_cost_usd"] + float(t_v.get("total_cost_usd", 0.0) or 0.0), 7
+                                    )
+                    if merged_tm:
+                        rekeyed_mem_tools = {fallback_agent: merged_tm}
+
+                for idx, (m_name, m_data) in enumerate(sess_info.get("breakdown_by_model", {}).items()):
+                    m_copy = dict(m_data)
+                    m_copy.pop("scope", None)
+                    m_llm = float(m_copy.get("llm_cost_usd", m_copy.get("total_cost_usd", 0.0)) or 0.0)
+                    m_copy["llm_cost_usd"] = m_llm
+                    if idx == 0 and (st_tool_cost > 0 or st_tool_calls > 0):
+                        m_copy["tool_cost_usd"] = st_tool_cost
+                        m_copy["tool_calls_count"] = st_tool_calls
+                        m_copy["tool_latency_ms"] = st_tool_lat
+                        m_copy["total_cost_usd"] = round(m_llm + st_tool_cost, 7)
+                        m_copy["gross_cost_usd"] = round(float(m_copy.get("gross_cost_usd", m_llm) or 0.0) + st_tool_cost, 7)
+                        m_copy["breakdown_by_tool"] = rekeyed_mem_tools
+                    else:
+                        m_copy["tool_cost_usd"] = 0.0
+                        m_copy["tool_calls_count"] = 0
+                        m_copy["breakdown_by_tool"] = {}
+                    mm_row = _normalize_row(
+                        {
+                            **m_copy,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "session_id": sess_id,
+                            "scope": "session",
+                            "agent_name": fallback_agent,
+                            "root_agent_name": fallback_agent,
+                            "parent_agent_name": None,
+                            "model_name": m_name,
+                            "status": norm_mem_status,
+                            "is_failure": sess_info.get("is_failure", False),
+                            "error": sess_info.get("error"),
+                        },
+                        source="live_memory",
+                    )
+                    deduped[_row_dedup_key(mm_row)] = mm_row
             if "live_memory" not in sources_found:
                 sources_found.append("live_memory")
     except Exception as e:
         logger.debug(f"[FinOps Dashboard] In-memory inspection error: {e}")
 
-    # 3. Optional BigQuery Live Query (cached for 15s)
+    # 3. Optional BigQuery Live Query (cached per table_id for 15s, closing Client cleanly)
     bq_error = None
     resolved_bq = bigquery_table or os.getenv("ADK_FINOPS_BIGQUERY_TABLE")
     if include_bigquery and resolved_bq:
         now = time.time()
-        if now - _BQ_CACHE["timestamp"] > _BQ_CACHE_TTL_SEC:
-            try:
-                from google.cloud import bigquery
+        bq_rows: list[dict[str, Any]] = []
+        try:
+            safe_bq = validate_bq_table_id(resolved_bq)
+        except Exception as val_err:
+            safe_bq = ""
+            bq_error = str(val_err)
 
-                safe_bq = validate_bq_table_id(resolved_bq)
-                parts = safe_bq.split(".")
-                client = bigquery.Client(project=parts[0] if len(parts) == 3 else None)
-                query = f"""
-                SELECT
-                  CAST(timestamp AS STRING) AS timestamp,
-                  session_id,
-                  turn_id,
-                  scope,
-                  agent_name,
-                  model_name,
-                  COALESCE(JSON_VALUE(tags, '$.status'), 'success') AS status,
-                  COALESCE(CAST(JSON_VALUE(tags, '$.is_failure') AS BOOL), FALSE) AS is_failure,
-                  JSON_VALUE(tags, '$.error') AS error,
-                  JSON_VALUE(tags, '$.root_agent_name') AS root_agent_name,
-                  JSON_VALUE(tags, '$.parent_agent_name') AS parent_agent_name,
-                  prompt_tokens,
-                  completion_tokens,
-                  thoughts_tokens,
-                  cached_tokens,
-                  total_tokens,
-                  llm_cost_usd,
-                  tool_cost_usd,
-                  total_cost_usd,
-                  gross_cost_usd,
-                  savings_usd,
-                  savings_pct,
-                  tool_calls_count,
-                  budget_limit_usd,
-                  budget_utilization_pct,
-                  budget_exceeded,
-                  breakdown_by_agent,
-                  breakdown_by_tool,
-                  tags
-                FROM `{safe_bq}`
-                ORDER BY timestamp DESC
-                LIMIT 300
-                """
-                bq_rows = [dict(r.items()) for r in client.query(query).result()]
-                _BQ_CACHE["rows"] = bq_rows
-                _BQ_CACHE["timestamp"] = now
-                _BQ_CACHE["error"] = None
-            except Exception as e:
-                _BQ_CACHE["error"] = str(e)
-        bq_error = _BQ_CACHE["error"]
-        for raw_bq in _BQ_CACHE["rows"]:
+        if safe_bq:
+            need_fetch = False
+            with _BQ_CACHE_LOCK:
+                cached_entry = _BQ_CACHE.get(safe_bq)
+                if cached_entry is None or (now - float(cached_entry.get("timestamp", 0.0)) > _BQ_CACHE_TTL_SEC):
+                    need_fetch = True
+                else:
+                    bq_rows = list(cached_entry.get("rows", []))
+                    bq_error = cached_entry.get("error")
+
+            if need_fetch:
+                client = None
+                try:
+                    from google.cloud import bigquery
+
+                    parts = safe_bq.split(".")
+                    client = bigquery.Client(project=parts[0] if len(parts) == 3 else None)
+                    query = f"""
+                    SELECT
+                      CAST(timestamp AS STRING) AS timestamp,
+                      session_id,
+                      turn_id,
+                      scope,
+                      agent_name,
+                      model_name,
+                      COALESCE(JSON_VALUE(tags, '$.status'), 'success') AS status,
+                      COALESCE(CAST(JSON_VALUE(tags, '$.is_failure') AS BOOL), FALSE) AS is_failure,
+                      JSON_VALUE(tags, '$.error') AS error,
+                      JSON_VALUE(tags, '$.root_agent_name') AS root_agent_name,
+                      JSON_VALUE(tags, '$.parent_agent_name') AS parent_agent_name,
+                      prompt_tokens,
+                      completion_tokens,
+                      thoughts_tokens,
+                      cached_tokens,
+                      total_tokens,
+                      llm_cost_usd,
+                      tool_cost_usd,
+                      total_cost_usd,
+                      gross_cost_usd,
+                      savings_usd,
+                      savings_pct,
+                      tool_calls_count,
+                      latency_ms,
+                      llm_latency_ms,
+                      tool_latency_ms,
+                      ttft_ms,
+                      output_tokens_per_sec,
+                      total_tokens_per_sec,
+                      budget_limit_usd,
+                      budget_utilization_pct,
+                      budget_exceeded,
+                      breakdown_by_agent,
+                      breakdown_by_model,
+                      breakdown_by_tool,
+                      tags
+                    FROM `{safe_bq}`
+                    ORDER BY timestamp DESC
+                    LIMIT 300
+                    """
+                    bq_rows = [dict(r.items()) for r in client.query(query).result()]
+                    bq_error = None
+                except Exception as e:
+                    bq_error = str(e)
+                    with _BQ_CACHE_LOCK:
+                        bq_rows = list((_BQ_CACHE.get(safe_bq) or {}).get("rows", []))
+                finally:
+                    if client is not None and hasattr(client, "close"):
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+                with _BQ_CACHE_LOCK:
+                    _BQ_CACHE[safe_bq] = {"timestamp": now, "rows": bq_rows, "error": bq_error}
+
+        for raw_bq in bq_rows:
             row = _normalize_row(raw_bq, source="bigquery")
-            key = (row["session_id"], row["scope"], row["agent_name"] or "__ALL__")
+            key = _row_dedup_key(row)
             if key not in deduped:
                 deduped[key] = row
-        if _BQ_CACHE["rows"] and "bigquery" not in sources_found:
+        if bq_rows and "bigquery" not in sources_found:
             sources_found.append("bigquery")
 
     rows = _enrich_hierarchy(list(deduped.values()))
@@ -704,6 +847,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <script>
       let rawRows = [];
       let isPaused = false;
+      let fetchInFlight = false;
       let effChart = null, agentChart = null, modelChart = null;
 
       function escapeHtml(val) {
@@ -726,6 +870,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       async function fetchMetrics() {
+        if (fetchInFlight) return;
+        fetchInFlight = true;
         const includeBq = document.getElementById('bqToggle').checked;
         try {
           const res = await fetch(`/api/metrics?include_bigquery=${includeBq}`);
@@ -737,6 +883,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           renderDashboard();
         } catch (e) {
           console.error('Dashboard fetch error:', e);
+        } finally {
+          fetchInFlight = false;
         }
       }
 
@@ -961,15 +1109,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           ? 'Root & Sub-Agent Cost Attribution ($)'
           : `Sub-Agents of 👑 ${rootVal} ($ Spend)`;
 
-        // Model Breakdown
+        // Model Breakdown (uses exact breakdown_by_model when present on multi-model rows)
         const modelMap = {};
         (chartSourceRows.length ? chartSourceRows : kpiRows).forEach(r => {
-          const m = r.model_name || 'gemini-2.5-flash';
-          if (!modelMap[m]) modelMap[m] = { prompt: 0, completion: 0, thoughts: 0, cached: 0 };
-          modelMap[m].prompt += r.prompt_tokens || 0;
-          modelMap[m].completion += r.completion_tokens || 0;
-          modelMap[m].thoughts += r.thoughts_tokens || 0;
-          modelMap[m].cached += r.cached_tokens || 0;
+          const bbm = r.breakdown_by_model;
+          if (bbm && typeof bbm === 'object' && Object.keys(bbm).length > 0) {
+            Object.entries(bbm).forEach(([mKey, mStats]) => {
+              if (!modelMap[mKey]) modelMap[mKey] = { prompt: 0, completion: 0, thoughts: 0, cached: 0 };
+              modelMap[mKey].prompt += (mStats && mStats.prompt_tokens) || 0;
+              modelMap[mKey].completion += (mStats && mStats.completion_tokens) || 0;
+              modelMap[mKey].thoughts += (mStats && mStats.thoughts_tokens) || 0;
+              modelMap[mKey].cached += (mStats && mStats.cached_tokens) || 0;
+            });
+          } else {
+            const m = r.model_name || 'unattributed';
+            if (!modelMap[m]) modelMap[m] = { prompt: 0, completion: 0, thoughts: 0, cached: 0 };
+            modelMap[m].prompt += r.prompt_tokens || 0;
+            modelMap[m].completion += r.completion_tokens || 0;
+            modelMap[m].thoughts += r.thoughts_tokens || 0;
+            modelMap[m].cached += r.cached_tokens || 0;
+          }
         });
 
         updateCharts(effCost, wastedCost, savedCost, agentMap, modelMap);
@@ -1302,7 +1461,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 
 def create_dashboard_app(
-    log_dir: str | Path = "logs",
+    log_dir: str | Path | None = "logs",
     bigquery_table: str | None = None,
     api_key: str | None = None,
 ) -> Any:
@@ -1312,7 +1471,8 @@ def create_dashboard_app(
 
     globals()["Request"] = Request
 
-    app = FastAPI(title="ADK FinOps Live Tracker", version="0.8.0")
+    eff_log_dir = None if str(log_dir or "").strip().lower() in ("", "none", "null") else log_dir
+    app = FastAPI(title="ADK FinOps Live Tracker", version=__version__)
     configured_api_key = (api_key or os.environ.get("ADK_FINOPS_DASHBOARD_API_KEY") or "").strip()
 
     @app.get("/", response_class=HTMLResponse)
@@ -1321,8 +1481,9 @@ def create_dashboard_app(
 
     @app.get("/api/metrics", response_class=JSONResponse)
     async def api_metrics(include_bigquery: bool = True) -> dict[str, Any]:
-        return collect_telemetry_rows(
-            log_dir=log_dir,
+        return await asyncio.to_thread(
+            collect_telemetry_rows,
+            log_dir=eff_log_dir,
             include_bigquery=include_bigquery,
             bigquery_table=bigquery_table,
         )
@@ -1331,22 +1492,43 @@ def create_dashboard_app(
     async def api_ingest(request: Request) -> dict[str, Any]:
         """Allows remote agents across an organization to push telemetry rows directly to a central dashboard."""
         if configured_api_key:
-            provided_key = (
-                request.headers.get("X-FinOps-Key")
-                or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-                or ""
-            ).strip()
+            x_key = (request.headers.get("X-FinOps-Key") or "").strip()
+            auth_hdr = (request.headers.get("Authorization") or "").strip()
+            bearer_key = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            provided_key = x_key or bearer_key
             if not provided_key or not hmac.compare_digest(provided_key, configured_api_key):
                 raise HTTPException(status_code=401, detail="Invalid or missing X-FinOps-Key / Bearer token.")
 
+        content_length_hdr = request.headers.get("Content-Length")
+        if content_length_hdr and content_length_hdr.isdigit() and int(content_length_hdr) > MAX_INGEST_BODY_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Request body exceeds maximum size of {MAX_INGEST_BODY_BYTES} bytes.",
+            )
+        raw_body = await request.body()
+        if len(raw_body) > MAX_INGEST_BODY_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Request body exceeds maximum size of {MAX_INGEST_BODY_BYTES} bytes.",
+            )
+
         try:
-            payload = await request.json()
+            payload = json.loads(raw_body.decode("utf-8"))
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON payload.")
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="JSON payload must be an object.")
 
-        raw_rows_in = payload.get("rows", [payload] if "session_id" in payload else [])
+        if "rows" in payload:
+            raw_rows_in = payload["rows"]
+        elif any(
+            k in payload
+            for k in ("session_id", "prompt_tokens", "total_tokens", "total_cost_usd", "model_name", "agent_name")
+        ):
+            raw_rows_in = [payload]
+        else:
+            raw_rows_in = []
+
         if not isinstance(raw_rows_in, list):
             raise HTTPException(status_code=400, detail="'rows' must be a list of telemetry dictionaries.")
         if len(raw_rows_in) > MAX_INGEST_BATCH_ROWS:
@@ -1362,9 +1544,9 @@ def create_dashboard_app(
             count += 1
 
         # Also persist normalized rows to local JSONL on the central dashboard server if log_dir is configured
-        if count > 0 and log_dir:
+        if count > 0 and eff_log_dir:
             try:
-                first_dir = str(log_dir).split(",")[0].strip()
+                first_dir = str(eff_log_dir).split(",")[0].strip()
                 if first_dir:
                     persist_file = Path(first_dir) / "ingested_costs.jsonl"
                     persist_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1391,22 +1573,33 @@ def _find_free_port(preferred_port: int = 8088) -> int:
 def start_background_dashboard(
     port: int = 8088,
     host: str = "127.0.0.1",
-    log_dir: str | Path = "logs",
+    log_dir: str | Path | None = "logs",
     bigquery_table: str | None = None,
-) -> str:
+    api_key: str | None = None,
+) -> str | None:
     """Starts the FastAPI live dashboard in a non-blocking daemon thread."""
     global _DASHBOARD_THREAD, _DASHBOARD_URL
     if _DASHBOARD_THREAD is not None and _DASHBOARD_THREAD.is_alive() and _DASHBOARD_URL:
         return _DASHBOARD_URL
+
+    try:
+        import fastapi as _fa  # noqa: F401
+        import uvicorn
+    except ImportError:
+        warn = (
+            "⚠️ [FinOps Live Dashboard] FastAPI and Uvicorn are required to run the live web dashboard. "
+            "Install them via: pip install 'adk-finops[dashboard]'"
+        )
+        print(warn, flush=True)
+        logger.warning(warn)
+        return None
 
     actual_port = _find_free_port(port)
     _DASHBOARD_URL = f"http://{host}:{actual_port}"
 
     def _run_server() -> None:
         try:
-            import uvicorn
-
-            app = create_dashboard_app(log_dir=log_dir, bigquery_table=bigquery_table)
+            app = create_dashboard_app(log_dir=log_dir, bigquery_table=bigquery_table, api_key=api_key)
             config = uvicorn.Config(
                 app=app,
                 host=host,
@@ -1565,33 +1758,72 @@ def generate_finops_report(
             }
         )
 
-    # Per-Model Breakdown
+    # Per-Model Breakdown (uses exact per-model dict when present to prevent 2x duplication on multi-model agents)
     by_model: dict[str, dict[str, Any]] = {}
     for r in agent_source_rows:
-        m_raw = r.get("model_name") or "unknown"
-        for m_name in [m.strip() for m in str(m_raw).split(",") if m.strip()]:
-            m_entry = by_model.setdefault(
-                m_name,
-                {
-                    "model_name": m_name,
-                    "rows": 0,
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "thoughts_tokens": 0,
-                    "cached_tokens": 0,
-                    "total_tokens": 0,
-                    "llm_cost_usd": 0.0,
-                    "savings_usd": 0.0,
-                },
-            )
-            m_entry["rows"] += 1
-            m_entry["prompt_tokens"] += int(r.get("prompt_tokens", 0))
-            m_entry["completion_tokens"] += int(r.get("completion_tokens", 0))
-            m_entry["thoughts_tokens"] += int(r.get("thoughts_tokens", 0))
-            m_entry["cached_tokens"] += int(r.get("cached_tokens", 0))
-            m_entry["total_tokens"] += int(r.get("total_tokens", 0))
-            m_entry["llm_cost_usd"] = round(m_entry["llm_cost_usd"] + float(r.get("llm_cost_usd", 0.0)), 6)
-            m_entry["savings_usd"] = round(m_entry["savings_usd"] + float(r.get("savings_usd", 0.0)), 6)
+        bbm = r.get("breakdown_by_model")
+        if isinstance(bbm, dict) and bbm:
+            for m_name, m_stats in bbm.items():
+                if not isinstance(m_stats, dict):
+                    continue
+                m_entry = by_model.setdefault(
+                    m_name,
+                    {
+                        "model_name": m_name,
+                        "rows": 0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "thoughts_tokens": 0,
+                        "cached_tokens": 0,
+                        "total_tokens": 0,
+                        "llm_cost_usd": 0.0,
+                        "savings_usd": 0.0,
+                    },
+                )
+                p_t = int(m_stats.get("prompt_tokens", 0))
+                c_t = int(m_stats.get("completion_tokens", 0))
+                th_t = int(m_stats.get("thoughts_tokens", 0))
+                ca_t = int(m_stats.get("cached_tokens", 0))
+                tot_t = int(m_stats.get("total_tokens", p_t + c_t + th_t))
+                m_cost = float(m_stats.get("llm_cost_usd", m_stats.get("total_cost_usd", 0.0)))
+                m_sav = float(m_stats.get("savings_usd", 0.0))
+                m_entry["rows"] += 1
+                m_entry["prompt_tokens"] += p_t
+                m_entry["completion_tokens"] += c_t
+                m_entry["thoughts_tokens"] += th_t
+                m_entry["cached_tokens"] += ca_t
+                m_entry["total_tokens"] += tot_t
+                m_entry["llm_cost_usd"] = round(m_entry["llm_cost_usd"] + m_cost, 6)
+                m_entry["savings_usd"] = round(m_entry["savings_usd"] + m_sav, 6)
+        else:
+            m_raw = r.get("model_name") or "unknown"
+            m_parts = [m.strip() for m in str(m_raw).split(",") if m.strip()] or ["unknown"]
+            n_parts = len(m_parts)
+            for idx, m_name in enumerate(m_parts):
+                m_entry = by_model.setdefault(
+                    m_name,
+                    {
+                        "model_name": m_name,
+                        "rows": 0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "thoughts_tokens": 0,
+                        "cached_tokens": 0,
+                        "total_tokens": 0,
+                        "llm_cost_usd": 0.0,
+                        "savings_usd": 0.0,
+                    },
+                )
+                # Split evenly across comma-separated models if breakdown_by_model was unavailable so sums stay exact
+                share = 1.0 / n_parts
+                m_entry["rows"] += 1
+                m_entry["prompt_tokens"] += int(round(int(r.get("prompt_tokens", 0)) * share))
+                m_entry["completion_tokens"] += int(round(int(r.get("completion_tokens", 0)) * share))
+                m_entry["thoughts_tokens"] += int(round(int(r.get("thoughts_tokens", 0)) * share))
+                m_entry["cached_tokens"] += int(round(int(r.get("cached_tokens", 0)) * share))
+                m_entry["total_tokens"] += int(round(int(r.get("total_tokens", 0)) * share))
+                m_entry["llm_cost_usd"] = round(m_entry["llm_cost_usd"] + float(r.get("llm_cost_usd", 0.0)) * share, 6)
+                m_entry["savings_usd"] = round(m_entry["savings_usd"] + float(r.get("savings_usd", 0.0)) * share, 6)
 
     model_list = sorted(by_model.values(), key=lambda x: x["llm_cost_usd"], reverse=True)
 
@@ -1601,6 +1833,8 @@ def generate_finops_report(
         tb = r.get("breakdown_by_tool")
         if isinstance(tb, dict):
             for ag_key, t_map in tb.items():
+                if r.get("agent_name") and r.get("agent_name") != ag_key:
+                    continue
                 if isinstance(t_map, dict):
                     for t_name, t_info in t_map.items():
                         calls = int(t_info.get("calls", 0)) if isinstance(t_info, dict) else int(t_info or 0)
@@ -1710,6 +1944,20 @@ def generate_finops_report(
             lines.append(
                 f"| **`{m['model_name']}`** | {m['rows']} | {m['prompt_tokens']:,} | {m['completion_tokens']:,} | {m['thoughts_tokens']:,} | {m['cached_tokens']:,} | **${m['llm_cost_usd']:.6f}** | ${m['savings_usd']:.6f} |"
             )
+        if report_data["by_tool"]:
+            lines.extend(
+                [
+                    "",
+                    "## 4. Per-Tool & Grounding Breakdown",
+                    "",
+                    "| Agent | Tool | Calls | Tool Cost |",
+                    "| :--- | :--- | ---: | ---: |",
+                ]
+            )
+            for t in report_data["by_tool"]:
+                lines.append(
+                    f"| `{t['agent_name']}` | **`{t['tool_name']}`** | {t['calls']} | **${t['total_cost_usd']:.6f}** |"
+                )
         rendered_text = "\n".join(lines) + "\n"
         if print_report:
             print(rendered_text)
@@ -1717,15 +1965,17 @@ def generate_finops_report(
         # Rich terminal table output
         try:
             from rich.console import Console
+            from rich.markup import escape as rich_escape
             from rich.panel import Panel
             from rich.table import Table
 
-            console = Console()
+            console = Console(record=bool(output_path))
             k = report_data["kpis"]
-            src_str = ", ".join(report_data["sources"]) or "none"
+            src_str = rich_escape(", ".join(report_data["sources"]) or "none")
+            bq_tbl_str = rich_escape(str(report_data["bigquery_table"])) if report_data["bigquery_table"] else ""
             header_lines = [
                 f"[bold cyan]Sources Merged:[/bold cyan] {src_str}"
-                + (f"  |  [bold cyan]BigQuery:[/bold cyan] {report_data['bigquery_table']}" if report_data["bigquery_table"] else ""),
+                + (f"  |  [bold cyan]BigQuery:[/bold cyan] {bq_tbl_str}" if bq_tbl_str else ""),
                 f"[bold green]Total Net Spend:[/bold green] ${k['total_cost_usd']:.6f} (LLM: ${k['llm_cost_usd']:.6f} | Tools: ${k['tool_cost_usd']:.6f})   "
                 f"[bold yellow]Caching Savings:[/bold yellow] ${k['savings_usd']:.6f} ({k['savings_pct']:.1f}%)",
                 f"[bold white]Sessions:[/bold white] {k['total_sessions']} (✅ {k['success_sessions']} success | ❌ {k['failed_sessions']} failed)   "
@@ -1733,57 +1983,84 @@ def generate_finops_report(
                 f"[bold magenta]Total Tokens:[/bold magenta] {k['total_tokens']:,}",
             ]
             if report_data.get("bigquery_error"):
-                header_lines.append(f"[yellow]⚠️ BigQuery Note: {report_data['bigquery_error']}[/yellow]")
+                header_lines.append(f"[yellow]⚠️ BigQuery Note: {rich_escape(str(report_data['bigquery_error']))}[/yellow]")
 
-            if print_report:
-                console.print(Panel("\n".join(header_lines), title="📊 ADK FinOps Unified Telemetry Report (Local + BigQuery)", border_style="cyan"))
+            if print_report or output_path:
+                target_console = console if print_report else Console(record=True, file=open(os.devnull, "w"))
+                try:
+                    target_console.print(Panel("\n".join(header_lines), title="📊 ADK FinOps Unified Telemetry Report (Local + BigQuery)", border_style="cyan"))
 
-                ag_table = Table(title="🤖 Per-Agent Cost Attribution (Root ➔ Sub-Agent)", show_header=True, header_style="bold cyan")
-                ag_table.add_column("Root Agent", style="dim")
-                ag_table.add_column("Agent Name", style="bold white")
-                ag_table.add_column("Sessions", justify="right")
-                ag_table.add_column("Tokens", justify="right")
-                ag_table.add_column("LLM Cost", justify="right")
-                ag_table.add_column("Tool Fees", justify="right")
-                ag_table.add_column("Total Cost", justify="right", style="bold green")
-                ag_table.add_column("Share %", justify="right")
-                for a in report_data["by_agent"]:
-                    ag_table.add_row(
-                        str(a["root_agent_name"]),
-                        str(a["agent_name"]),
-                        str(a["sessions_count"]),
-                        f"{a['total_tokens']:,}",
-                        f"${a['llm_cost_usd']:.6f}",
-                        f"${a['tool_cost_usd']:.6f}",
-                        f"${a['total_cost_usd']:.6f}",
-                        f"{a['share_pct']:.1f}%",
-                    )
-                console.print(ag_table)
+                    ag_table = Table(title="🤖 Per-Agent Cost Attribution (Root ➔ Sub-Agent)", show_header=True, header_style="bold cyan")
+                    ag_table.add_column("Root Agent", style="dim")
+                    ag_table.add_column("Agent Name", style="bold white")
+                    ag_table.add_column("Sessions", justify="right")
+                    ag_table.add_column("Tokens", justify="right")
+                    ag_table.add_column("LLM Cost", justify="right")
+                    ag_table.add_column("Tool Fees", justify="right")
+                    ag_table.add_column("Total Cost", justify="right", style="bold green")
+                    ag_table.add_column("Share %", justify="right")
+                    for a in report_data["by_agent"]:
+                        ag_table.add_row(
+                            rich_escape(str(a["root_agent_name"])),
+                            rich_escape(str(a["agent_name"])),
+                            str(a["sessions_count"]),
+                            f"{a['total_tokens']:,}",
+                            f"${a['llm_cost_usd']:.6f}",
+                            f"${a['tool_cost_usd']:.6f}",
+                            f"${a['total_cost_usd']:.6f}",
+                            f"{a['share_pct']:.1f}%",
+                        )
+                    target_console.print(ag_table)
 
-                m_table = Table(title="🧠 Per-Model Spend & Token Breakdown", show_header=True, header_style="bold magenta")
-                m_table.add_column("Model", style="bold white")
-                m_table.add_column("Records", justify="right")
-                m_table.add_column("Prompt", justify="right")
-                m_table.add_column("Completion", justify="right")
-                m_table.add_column("Thoughts", justify="right")
-                m_table.add_column("Cached", justify="right")
-                m_table.add_column("LLM Cost", justify="right", style="bold green")
-                m_table.add_column("Savings", justify="right", style="yellow")
-                for m in report_data["by_model"]:
-                    m_table.add_row(
-                        str(m["model_name"]),
-                        str(m["rows"]),
-                        f"{m['prompt_tokens']:,}",
-                        f"{m['completion_tokens']:,}",
-                        f"{m['thoughts_tokens']:,}",
-                        f"{m['cached_tokens']:,}",
-                        f"${m['llm_cost_usd']:.6f}",
-                        f"${m['savings_usd']:.6f}",
-                    )
-                console.print(m_table)
+                    m_table = Table(title="🧠 Per-Model Spend & Token Breakdown", show_header=True, header_style="bold magenta")
+                    m_table.add_column("Model", style="bold white")
+                    m_table.add_column("Records", justify="right")
+                    m_table.add_column("Prompt", justify="right")
+                    m_table.add_column("Completion", justify="right")
+                    m_table.add_column("Thoughts", justify="right")
+                    m_table.add_column("Cached", justify="right")
+                    m_table.add_column("LLM Cost", justify="right", style="bold green")
+                    m_table.add_column("Savings", justify="right", style="yellow")
+                    for m in report_data["by_model"]:
+                        m_table.add_row(
+                            rich_escape(str(m["model_name"])),
+                            str(m["rows"]),
+                            f"{m['prompt_tokens']:,}",
+                            f"{m['completion_tokens']:,}",
+                            f"{m['thoughts_tokens']:,}",
+                            f"{m['cached_tokens']:,}",
+                            f"${m['llm_cost_usd']:.6f}",
+                            f"${m['savings_usd']:.6f}",
+                        )
+                    target_console.print(m_table)
+
+                    if report_data["by_tool"]:
+                        t_table = Table(title="🔧 Per-Tool & Grounding Spend Breakdown", show_header=True, header_style="bold green")
+                        t_table.add_column("Agent", style="bold white")
+                        t_table.add_column("Tool", style="cyan")
+                        t_table.add_column("Calls", justify="right")
+                        t_table.add_column("Tool Cost", justify="right", style="bold yellow")
+                        for t in report_data["by_tool"]:
+                            t_table.add_row(
+                                rich_escape(str(t["agent_name"])),
+                                rich_escape(str(t["tool_name"])),
+                                str(t["calls"]),
+                                f"${t['total_cost_usd']:.6f}",
+                            )
+                        target_console.print(t_table)
+
+                    if output_path:
+                        rendered_text = target_console.export_text(clear=True)
+                finally:
+                    if not print_report and hasattr(target_console, "file") and target_console.file:
+                        try:
+                            target_console.file.close()
+                        except Exception:
+                            pass
         except Exception:
+            rendered_text = json.dumps(report_data, indent=2)
             if print_report:
-                print(json.dumps(report_data, indent=2))
+                print(rendered_text)
 
     if output_path:
         out_p = Path(output_path)
@@ -1955,15 +2232,29 @@ def cli_main() -> None:
         )
         return
 
-    import uvicorn
+    try:
+        import fastapi as _fa  # noqa: F401
+        import uvicorn
+    except ImportError:
+        print(
+            "\n❌ FastAPI and Uvicorn are required to run `adk-finops dashboard`.\n"
+            "   Install them via: pip install 'adk-finops[dashboard]'\n"
+            "   (Tip: `adk-finops report` works without FastAPI/Uvicorn!)\n",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
+    eff_cli_log_dir = None if str(args.log_dir or "").strip().lower() in ("", "none", "null") else args.log_dir
     app = create_dashboard_app(
-        log_dir=args.log_dir,
+        log_dir=eff_cli_log_dir,
         bigquery_table=args.bigquery_table,
         api_key=args.api_key,
     )
     print(f"\n📊 ADK FinOps Near-Live Dashboard running at: http://{args.host}:{args.port}")
-    print(f"   • Watching local log directory: {Path(args.log_dir).resolve()}")
+    if eff_cli_log_dir:
+        print(f"   • Watching local log directory: {Path(eff_cli_log_dir).resolve()}")
+    else:
+        print("   • Local log directory watching: Disabled (--log-dir none)")
     if args.api_key:
         print("   • Ingest Auth (/api/ingest):    Enabled (X-FinOps-Key / Bearer token required)")
     if args.bigquery_table:

@@ -44,6 +44,8 @@ CSV_FIELDNAMES = [
     "session_id",
     "turn_id",
     "scope",
+    "root_agent_name",
+    "parent_agent_name",
     "agent_name",
     "model_name",
     "status",
@@ -249,7 +251,7 @@ class HTTPExporter(BaseExporter):
     ) -> None:
         """Serializes FinOps rows and POSTs them as JSON to `self.endpoint`."""
         import urllib.request
-        from ..rate_card import _create_ssl_context
+        from ..rate_card import _open_safe_url
 
         rows = self._prepare_rows(
             summary=summary,
@@ -271,9 +273,8 @@ class HTTPExporter(BaseExporter):
             headers=headers,
             method="POST",
         )
-        ctx = _create_ssl_context() if self.endpoint.lower().startswith("https://") else None
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout, context=ctx) as resp:
+            with _open_safe_url(req, timeout=self.timeout, allow_http=True) as resp:
                 if 200 <= resp.status < 300:
                     msg = f"[FinOps HTTP] Pushed {len(rows)} row(s) to central dashboard ({self.endpoint})"
                     print(msg, flush=True)

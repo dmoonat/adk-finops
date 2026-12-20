@@ -12,51 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import asyncio
-import inspect
-import sys
-from pathlib import Path
-
-# Add src to sys.path
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
-
-import test_advisor
-import test_bigquery_exporter
-import test_budget
-import test_display
-import test_exporters
-import test_latency_throughput
-import test_multi_agent
-import test_plugin
-import test_preflight_guard
-import test_rate_card
-import test_savings
-import test_security
-import test_task_efficiency
-import test_tracker
-import unittest
-
-modules = [
-    test_rate_card,
-    test_tracker,
-    test_plugin,
-    test_budget,
-    test_savings,
-    test_multi_agent,
-    test_display,
-    test_bigquery_exporter,
-    test_task_efficiency,
-    test_advisor,
-    test_exporters,
-    test_preflight_guard,
-    test_security,
-    test_latency_throughput,
-]
-
 import contextlib
+import importlib
+import inspect
 import io
 import os
+import sys
 import tempfile
+import unittest
+from pathlib import Path
+
+# Add src and tests to sys.path
+TESTS_DIR = Path(__file__).parent
+sys.path.insert(0, str(TESTS_DIR.parent / "src"))
+sys.path.insert(0, str(TESTS_DIR))
+
+from adk_finops import CostTracker, RateCardRegistry
+
+
+def _discover_test_modules():
+    mods = []
+    for p in sorted(TESTS_DIR.glob("test_*.py")):
+        mods.append(importlib.import_module(p.stem))
+    return mods
+
+
+_NOT_SET = object()
 
 
 class _MiniMonkeyPatch:
@@ -72,9 +56,16 @@ class _MiniMonkeyPatch:
     def delenv(self, name, raising=True):
         if name not in self._env_backups:
             self._env_backups[name] = os.environ.get(name)
+        if raising and name not in os.environ:
+            raise KeyError(name)
         os.environ.pop(name, None)
 
-    def setattr(self, target, name, value):
+    def setattr(self, target, name, value=_NOT_SET):
+        if value is _NOT_SET and isinstance(target, str):
+            mod_path, attr = target.rsplit(".", 1)
+            value = name
+            target = importlib.import_module(mod_path)
+            name = attr
         orig = getattr(target, name)
         self._attr_backups.append((target, name, orig))
         setattr(target, name, value)
@@ -96,27 +87,43 @@ class _MiniCapSys:
 
     def readouterr(self):
         from collections import namedtuple
+
         Res = namedtuple("CaptureResult", ["out", "err"])
-        return Res(self._out.getvalue(), self._err.getvalue())
+        out_val, err_val = self._out.getvalue(), self._err.getvalue()
+        self._out.seek(0)
+        self._out.truncate(0)
+        self._err.seek(0)
+        self._err.truncate(0)
+        return Res(out_val, err_val)
 
 
 def run_all():
+    modules = _discover_test_modules()
     passed = 0
     failed = 0
     print("=" * 60)
-    print("Running adk-finops Complete Test Suite (All 13 Modules)")
+    print(f"Running adk-finops Complete Test Suite (All {len(modules)} Modules)")
     print("=" * 60)
 
     for mod in modules:
         mod_name = mod.__name__
         print(f"\n📂 {mod_name}")
-        for attr_name in dir(mod):
+        # Reset global state between test modules to avoid cross-module pollution
+        CostTracker.reset()
+        CostTracker.set_registry(RateCardRegistry())
+
+        setup_fn = getattr(mod, "setup_function", None)
+        teardown_fn = getattr(mod, "teardown_function", None)
+
+        for attr_name in sorted(dir(mod)):
             if attr_name.startswith("test_"):
                 fn = getattr(mod, attr_name)
-                if callable(fn):
+                if callable(fn) and not isinstance(fn, type):
                     mp = _MiniMonkeyPatch()
                     out_buf, err_buf = io.StringIO(), io.StringIO()
                     try:
+                        if callable(setup_fn):
+                            setup_fn()
                         sig = inspect.signature(fn)
                         with tempfile.TemporaryDirectory() as tmpdir:
                             kwargs = {}
@@ -141,9 +148,13 @@ def run_all():
                     except Exception as e:
                         print(f"  ❌ {attr_name}: {e}")
                         import traceback
+
                         traceback.print_exc()
                         failed += 1
                     finally:
+                        if callable(teardown_fn):
+                            with contextlib.suppress(Exception):
+                                teardown_fn()
                         mp.undo()
             elif isinstance(getattr(mod, attr_name), type) and issubclass(getattr(mod, attr_name), unittest.TestCase):
                 cls_obj = getattr(mod, attr_name)
@@ -169,6 +180,7 @@ def run_all():
     print("=" * 60)
     if failed > 0:
         sys.exit(1)
+
 
 if __name__ == "__main__":
     run_all()

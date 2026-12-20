@@ -9,6 +9,12 @@ on:
       - "docs/**"
       - "examples/**"
   workflow_call:
+    inputs:
+      checkout_ref:
+        description: "Optional Git ref to check out when invoked from another workflow (e.g. 'main')"
+        required: false
+        default: ""
+        type: string
   workflow_dispatch:
     inputs:
       bump_type:
@@ -25,10 +31,6 @@ permissions:
   contents: write
   id-token: write  # Enables PyPI Trusted Publishing (OIDC)
 
-concurrency:
-  group: pypi-release-main
-  cancel-in-progress: false
-
 jobs:
   build-and-release:
     # Guard against running on automated release commits pushed by github-actions[bot]
@@ -37,10 +39,14 @@ jobs:
       (!startsWith(github.event.head_commit.message, 'chore(release):') &&
        !contains(github.event.head_commit.message, '[skip ci]'))
     runs-on: ubuntu-latest
+    concurrency:
+      group: pypi-release-main
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.checkout_ref || '' }}
           fetch-depth: 0
 
       - name: Set up Python 3.11
@@ -53,7 +59,7 @@ jobs:
           python -m pip install --upgrade pip build twine
           pip install -e ".[dev]"
 
-      - name: Run complete unit & security test suite (all 13 test modules)
+      - name: Run complete unit & security test suite
         run: |
           pytest -o asyncio_mode=auto tests/ -q
           python tests/run_all_tests.py
@@ -114,22 +120,11 @@ jobs:
           print(f"Target release version: v{target_ver} (auto-bumped={bumped})")
           '
 
-      - name: Commit version bump and push Git tag
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ "${{ steps.version.outputs.bumped }}" = "true" ]; then
-            git add pyproject.toml src/adk_finops/_version.py
-            git commit -m "chore(release): ${{ steps.version.outputs.tag }} [skip ci]"
-            git push origin HEAD:main
-          fi
-          git tag -f "${{ steps.version.outputs.tag }}"
-          git push origin "${{ steps.version.outputs.tag }}"
-
-      - name: Build sdist and wheel package
+      - name: Build and validate sdist and wheel package
         run: |
           rm -rf dist/
           python -m build
+          twine check dist/*
 
       - name: Publish package to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -137,12 +132,29 @@ jobs:
           password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: true
 
+      - name: Commit version bump and push Git tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "${{ steps.version.outputs.bumped }}" = "true" ]; then
+            git add pyproject.toml src/adk_finops/_version.py
+            git commit -m "chore(release): ${{ steps.version.outputs.tag }} [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+          git tag -f "${{ steps.version.outputs.tag }}"
+          git push --force origin "${{ steps.version.outputs.tag }}"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.version.outputs.tag }}"
-          gh release create "$TAG" dist/* \
-            --title "$TAG" \
-            --generate-notes \
-            --latest
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --generate-notes \
+              --latest
+          fi

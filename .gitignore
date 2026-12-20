@@ -25,3 +25,6 @@ Thumbs.db
 
 # Environment variables
 .env
+
+# Test examples
+examples/

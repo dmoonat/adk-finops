@@ -35,6 +35,8 @@ logger = logging.getLogger("adk_finops.exporters.otel")
 class OpenTelemetryExporter(BaseExporter):
     """Enriches OpenTelemetry spans and exports traces to Arize Phoenix, OTLP Collectors, or Google Cloud Trace."""
 
+    MAX_RECORDED_ATTRIBUTES = 1_000
+
     def __init__(
         self,
         project_id: str | None = None,
@@ -63,6 +65,7 @@ class OpenTelemetryExporter(BaseExporter):
         self.auto_setup_cloud_trace = auto_setup_cloud_trace
         self.cloud_trace_enabled = False
         self._provider_checked = False
+        self._owned_processors: list[Any] = []
         self.recorded_attributes: list[dict[str, Any]] = []
 
     def ensure_provider_ready(self) -> None:
@@ -109,7 +112,9 @@ class OpenTelemetryExporter(BaseExporter):
                     if not endpoint.endswith("/v1/traces"):
                         endpoint = endpoint.rstrip("/") + "/v1/traces"
                     otlp_exporter = OTLPSpanExporter(endpoint=endpoint)
-                    provider.add_span_processor(BatchSpanProcessor(otlp_exporter))
+                    proc = BatchSpanProcessor(otlp_exporter)
+                    provider.add_span_processor(proc)
+                    self._owned_processors.append(proc)
                     if not isinstance(current_provider, TracerProvider):
                         trace.set_tracer_provider(provider)
                     self.cloud_trace_enabled = True
@@ -131,7 +136,9 @@ class OpenTelemetryExporter(BaseExporter):
                     if self.project_id
                     else CloudTraceSpanExporter()
                 )
-                provider.add_span_processor(BatchSpanProcessor(exporter))
+                proc = BatchSpanProcessor(exporter)
+                provider.add_span_processor(proc)
+                self._owned_processors.append(proc)
                 if not isinstance(current_provider, TracerProvider):
                     trace.set_tracer_provider(provider)
                 self.cloud_trace_enabled = True
@@ -234,12 +241,19 @@ class OpenTelemetryExporter(BaseExporter):
         if not rows:
             return
 
+        target_enrich_scope = "turn" if scope == "turn" else "session"
         for row in rows:
             attrs = self.build_otel_attributes(row)
+            while len(self.recorded_attributes) >= self.MAX_RECORDED_ATTRIBUTES:
+                self.recorded_attributes.pop(0)
             self.recorded_attributes.append(attrs)
 
             # 1. Enrich the currently active span with aggregate scope metrics (when agent_name is None)
-            if self.enrich_current_span and row.get("agent_name") is None:
+            if (
+                self.enrich_current_span
+                and row.get("agent_name") is None
+                and row.get("scope") == target_enrich_scope
+            ):
                 try:
                     from opentelemetry import trace
 
@@ -267,10 +281,16 @@ class OpenTelemetryExporter(BaseExporter):
                         logger.debug(f"[FinOps OTEL] Could not emit child span: {e}")
 
         if blocking:
-            self.close()
+            self.flush()
 
-    def close(self) -> None:
-        """Flushes pending OpenTelemetry spans to Cloud Trace / configured span processors."""
+    def flush(self) -> None:
+        """Flushes pending OpenTelemetry spans without shutting down processors."""
+        for proc in self._owned_processors:
+            try:
+                if hasattr(proc, "force_flush"):
+                    proc.force_flush()
+            except Exception:
+                pass
         try:
             from opentelemetry import trace
 
@@ -279,3 +299,14 @@ class OpenTelemetryExporter(BaseExporter):
                 provider.force_flush()
         except Exception as e:
             logger.debug(f"[FinOps OTEL] Could not flush TracerProvider: {e}")
+
+    def close(self) -> None:
+        """Flushes and shuts down owned OpenTelemetry span processors."""
+        self.flush()
+        while self._owned_processors:
+            proc = self._owned_processors.pop()
+            try:
+                if hasattr(proc, "shutdown"):
+                    proc.shutdown()
+            except Exception as e:
+                logger.debug(f"[FinOps OTEL] Could not shut down span processor: {e}")
