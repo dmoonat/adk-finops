@@ -23,6 +23,7 @@ Hooks directly into the Google ADK BasePlugin lifecycle to transparently track:
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import re
@@ -213,6 +214,13 @@ class FinOpsCostPlugin(BasePlugin):
         self._downgraded_agents: dict[str, str] = {}
         self._charged_error_tools: dict[str, bool] = {}
         self._server_grounded_turns: dict[str, int] = {}
+        self._billed_propagated_grounding: dict[str, set[Any]] = {}
+        self._invocation_scopes: dict[str, tuple[str, str, str | None]] = {}
+        self._nested_scope_var: contextvars.ContextVar[tuple[str, str, str | None] | None] = contextvars.ContextVar(
+            f"adk_finops_nested_scope_{id(self)}",
+            default=None,
+        )
+        self._nested_scope_tokens: dict[str, list[contextvars.Token[tuple[str, str, str | None] | None]]] = {}
 
         if self.bigquery_table:
             from .exporters.bigquery import BigQueryExporter
@@ -311,8 +319,32 @@ class FinOpsCostPlugin(BasePlugin):
         if discount_percent is not None:
             CostTracker.set_discount(discount_percent)
 
-    def _extract_ids(self, ctx: Any) -> tuple[str, str]:
-        """Extracts (turn_id, session_id) from any ADK invocation/callback/tool context."""
+    @staticmethod
+    def _unwrap_invocation_context(ctx: Any) -> Any:
+        """Unwraps the underlying ADK `InvocationContext` from `CallbackContext` / `ToolContext` if present."""
+        if ctx is None:
+            return None
+        for attr in ("_invocation_context", "invocation_context"):
+            inner = getattr(ctx, attr, None)
+            if inner is not None and type(inner).__name__ not in ("MagicMock", "Mock", "AsyncMock"):
+                return inner
+        return ctx
+
+    @classmethod
+    def _extract_parent_invocation_id(cls, ctx: Any) -> str | None:
+        """Extracts `_parent_invocation_id` set by ADK `AgentTool` nested runners when `include_plugins=True`."""
+        for candidate in (cls._unwrap_invocation_context(ctx), ctx):
+            if candidate is None:
+                continue
+            for attr in ("_parent_invocation_id", "parent_invocation_id"):
+                val = getattr(candidate, attr, None)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return None
+
+    @staticmethod
+    def _extract_raw_ids(ctx: Any) -> tuple[str, str]:
+        """Extracts raw (invocation_id, session_id) directly from `ctx` without parent-invocation remapping."""
         session_id = None
         sess_obj = getattr(ctx, "session", None)
         if sess_obj is not None and getattr(sess_obj, "id", None) is not None:
@@ -324,19 +356,103 @@ class FinOpsCostPlugin(BasePlugin):
                 session_id = str(inv_sess.id)
 
         raw_turn = getattr(ctx, "invocation_id", None)
+        if raw_turn is None:
+            inv_ctx = getattr(ctx, "invocation_context", None) or getattr(ctx, "_invocation_context", None)
+            raw_turn = getattr(inv_ctx, "invocation_id", None) if inv_ctx is not None else None
         turn_id = str(raw_turn) if raw_turn is not None else (session_id or "default_turn")
         session_id = session_id or turn_id
         return turn_id, session_id
+
+    def _extract_ids(self, ctx: Any) -> tuple[str, str]:
+        """Extracts (turn_id, session_id), unifying nested `AgentTool` invocations into the caller's turn and session."""
+        raw_turn, raw_sess = self._extract_raw_ids(ctx)
+        parent_inv_id = self._extract_parent_invocation_id(ctx)
+        if parent_inv_id:
+            parent_scope = self._invocation_scopes.get(parent_inv_id)
+            if parent_scope is not None:
+                if raw_turn != parent_scope[0]:
+                    self._record_bounded_ts(self._invocation_scopes, raw_turn, parent_scope)
+                return parent_scope[0], parent_scope[1]
+            active_nested = self._nested_scope_var.get()
+            if active_nested is not None:
+                if raw_turn != active_nested[0]:
+                    self._record_bounded_ts(self._invocation_scopes, raw_turn, active_nested)
+                return active_nested[0], active_nested[1]
+            return parent_inv_id, raw_sess
+
+        existing_scope = self._invocation_scopes.get(raw_turn)
+        if existing_scope is not None and (existing_scope[0], existing_scope[1]) != (raw_turn, raw_sess):
+            # `raw_turn` was previously bound as a nested child invocation
+            if raw_turn != existing_scope[0]:
+                return existing_scope[0], existing_scope[1]
+
+        active_nested = self._nested_scope_var.get()
+        if active_nested is not None and (raw_turn != active_nested[0] or raw_sess != active_nested[1]):
+            if raw_turn != active_nested[0]:
+                self._record_bounded_ts(self._invocation_scopes, raw_turn, active_nested)
+            return active_nested[0], active_nested[1]
+
+        return raw_turn, raw_sess
+
+    def _is_nested_invocation(self, ctx: Any) -> bool:
+        """Returns True if `ctx` belongs to a nested `AgentTool` child Runner rather than the top-level run."""
+        if self._extract_parent_invocation_id(ctx) is not None:
+            return True
+        raw_turn, raw_sess = self._extract_raw_ids(ctx)
+        eff_turn, eff_sess = self._extract_ids(ctx)
+        return (eff_turn, eff_sess) != (raw_turn, raw_sess)
+
+    @staticmethod
+    def _is_agent_tool(tool: Any) -> bool:
+        """Returns True if `tool` is an ADK `AgentTool` (e.g. `GoogleSearchAgentTool`) wrapping a sub-agent."""
+        if tool is None or type(tool).__name__ in ("MagicMock", "Mock", "AsyncMock"):
+            return False
+        for cls in getattr(tool.__class__, "__mro__", ()):
+            cls_name = getattr(cls, "__name__", "").lower()
+            cls_mod = getattr(cls, "__module__", "").lower()
+            if cls_name in (
+                "agenttool",
+                "googlesearchagenttool",
+                "_singleturnagenttool",
+                "_taskagenttool",
+            ) or cls_mod.endswith((".agent_tool", ".google_search_agent_tool")):
+                return True
+        wrapped_agent = getattr(tool, "agent", None)
+        if (
+            wrapped_agent is not None
+            and type(wrapped_agent).__name__ not in ("MagicMock", "Mock", "AsyncMock")
+            and isinstance(getattr(wrapped_agent, "name", None), str)
+            and hasattr(tool, "include_plugins")
+        ):
+            return True
+        return False
+
+    @classmethod
+    def _is_delegating_agent_tool(cls, tool: Any) -> bool:
+        """Returns True when `tool` is an `AgentTool` that propagates parent plugins (`include_plugins=True`)."""
+        if not cls._is_agent_tool(tool):
+            return False
+        inc = getattr(tool, "include_plugins", True)
+        if type(inc).__name__ in ("MagicMock", "Mock", "AsyncMock"):
+            return True
+        return bool(inc)
 
     def _register_agent_tree(
         self,
         agent: Any,
         root_name: str | None = None,
         parent_name: str | None = None,
+        _visited: set[int] | None = None,
     ) -> str | None:
-        """Recursively discovers and registers ADK root -> sub-agent hierarchy."""
+        """Recursively discovers and registers ADK root -> sub-agent (and `AgentTool`) hierarchy."""
         if agent is None:
             return root_name
+        seen = _visited if _visited is not None else set()
+        obj_id = id(agent)
+        if obj_id in seen:
+            return root_name
+        seen.add(obj_id)
+
         name = getattr(agent, "name", None)
         if not isinstance(name, str) or not name:
             return root_name
@@ -359,18 +475,41 @@ class FinOpsCostPlugin(BasePlugin):
             root_agent_name=actual_root,
         )
         for sub in getattr(agent, "sub_agents", None) or []:
-            self._register_agent_tree(sub, root_name=actual_root, parent_name=name)
+            self._register_agent_tree(sub, root_name=actual_root, parent_name=name, _visited=seen)
+        for tool_item in getattr(agent, "tools", None) or []:
+            if self._is_agent_tool(tool_item):
+                wrapped = getattr(tool_item, "agent", None)
+                if wrapped is not None:
+                    self._register_agent_tree(wrapped, root_name=actual_root, parent_name=name, _visited=seen)
         return actual_root
+
+    def _resolve_root_agent_name(self, ctx: Any) -> str | None:
+        """Resolves any known root agent name for `ctx` (including parent `AgentTool` caller)."""
+        parent_inv_id = self._extract_parent_invocation_id(ctx)
+        if parent_inv_id and parent_inv_id in self._invocation_scopes:
+            return self._invocation_scopes[parent_inv_id][2]
+        active_nested = self._nested_scope_var.get()
+        if active_nested is not None and active_nested[2]:
+            return active_nested[2]
+        raw_turn, _ = self._extract_raw_ids(ctx)
+        if raw_turn in self._invocation_scopes:
+            return self._invocation_scopes[raw_turn][2]
+        return None
 
     def _extract_agent_name(self, ctx: Any) -> str:
         """Extracts the agent name and registers any discoverable agent hierarchy from context."""
+        inherited_root = self._resolve_root_agent_name(ctx)
         agent_obj = getattr(ctx, "agent", None)
         if agent_obj is not None:
-            self._register_agent_tree(agent_obj)
+            self._register_agent_tree(agent_obj, root_name=inherited_root, parent_name=inherited_root)
 
         inv_ctx = getattr(ctx, "invocation_context", None) or getattr(ctx, "_invocation_context", None)
         if inv_ctx is not None and getattr(inv_ctx, "agent", None) is not None:
-            self._register_agent_tree(getattr(inv_ctx, "agent", None))
+            self._register_agent_tree(
+                getattr(inv_ctx, "agent", None),
+                root_name=inherited_root,
+                parent_name=inherited_root,
+            )
 
         agent_name = getattr(ctx, "agent_name", None)
         if isinstance(agent_name, str) and agent_name:
@@ -444,6 +583,13 @@ class FinOpsCostPlugin(BasePlugin):
             return t_type, float(billable_spec.fee or 0.0), billable_spec.provider
         if clean_name in self.tool_rates:
             return clean_name, self.tool_rates[clean_name], None
+        # Skip delegating `AgentTool` wrappers (`GoogleSearchAgentTool`, etc. with `include_plugins=True`)
+        # because `FinOpsCostPlugin` already intercepts and bills the wrapped sub-agent's own LLM calls,
+        # server-side `grounding_metadata` queries, and inner tools directly.
+        if self._is_delegating_agent_tool(tool):
+            if clean_name in reg.registered_tools and clean_name not in _GOOGLE_GROUNDING_TOOLS:
+                return clean_name, reg.get_tool_fee(clean_name), None
+            return None, None, None
         if "mcp" in tool_module or "mcp" in tool_class_name:
             if clean_name in reg.registered_tools and clean_name not in _GOOGLE_GROUNDING_TOOLS:
                 return clean_name, reg.get_tool_fee(clean_name), None
@@ -479,6 +625,43 @@ class FinOpsCostPlugin(BasePlugin):
             return clean_name, reg.get_tool_fee(clean_name), None
         return None, None, None
 
+    def _push_nested_agent_tool_scope(
+        self,
+        t_key: str,
+        turn_id: str,
+        session_id: str,
+        root_name: str | None,
+    ) -> None:
+        token = self._nested_scope_var.set((turn_id, session_id, root_name))
+        if t_key in self._nested_scope_tokens:
+            self._nested_scope_tokens[t_key].append(token)
+        else:
+            self._record_bounded_ts(self._nested_scope_tokens, t_key, [token])
+
+    def _pop_nested_agent_tool_scope(
+        self,
+        turn_id: str,
+        agent_name: str,
+        tool_name: str,
+        tool_context: Any = None,
+    ) -> None:
+        t_key = self._tool_timing_key(turn_id, agent_name, tool_name, tool_context)
+        stack = self._nested_scope_tokens.get(t_key)
+        if not stack and ":" in t_key:
+            base_key = f"{turn_id}:{agent_name}:{(tool_name or 'tool').strip().lower()}"
+            stack = self._nested_scope_tokens.get(base_key)
+            t_key = base_key
+        if not stack:
+            return
+        token = stack.pop()
+        if not stack:
+            self._nested_scope_tokens.pop(t_key, None)
+        try:
+            self._nested_scope_var.reset(token)
+        except ValueError:
+            # Context mismatch across async task boundaries is harmless; outer Context copy stays clean
+            self._nested_scope_var.set(None)
+
     async def before_tool_callback(
         self,
         *,
@@ -496,6 +679,14 @@ class FinOpsCostPlugin(BasePlugin):
         else:
             self._record_bounded_ts(self._tool_start_ns, t_key, [time.perf_counter_ns()])
 
+        is_delegating_agent = self._is_delegating_agent_tool(tool)
+        if is_delegating_agent:
+            root_name = self._resolve_root_agent_name(tool_context) or agent_name
+            wrapped_agent = getattr(tool, "agent", None)
+            if wrapped_agent is not None:
+                self._register_agent_tree(wrapped_agent, root_name=root_name, parent_name=agent_name)
+            self._push_nested_agent_tool_scope(t_key, turn_id, session_id, root_name)
+
         if self.on_budget_exceeded == "halt":
             paid_type, est_fee, _ = self._classify_paid_tool(tool)
             if paid_type is not None:
@@ -512,6 +703,8 @@ class FinOpsCostPlugin(BasePlugin):
                             f"(current: ${cur:.4f} + tool fee: ${est_fee:.4f})"
                         )
                 if is_exceeded:
+                    if is_delegating_agent:
+                        self._pop_nested_agent_tool_scope(turn_id, agent_name, str(tool_name), tool_context)
                     self._pop_tool_elapsed_ms(turn_id, agent_name, str(tool_name), tool_context)
                     CostTracker.record_task_status(
                         session_id=session_id,
@@ -533,13 +726,23 @@ class FinOpsCostPlugin(BasePlugin):
             if hasattr(exporter, "ensure_provider_ready"):
                 exporter.ensure_provider_ready()
 
+        is_nested = self._is_nested_invocation(invocation_context)
+        raw_turn, _ = self._extract_raw_ids(invocation_context)
         turn_id, session_id = self._extract_ids(invocation_context)
-        root_name = self._register_agent_tree(getattr(invocation_context, "agent", None))
-        CostTracker.start_turn(turn_id=turn_id, session_id=session_id, root_agent_name=root_name)
-        self._record_bounded_ts(self._run_start_ns, turn_id, time.perf_counter_ns())
-        msg = f"[FinOps] Initialized cost tracking: turn={turn_id[:8]} session={session_id[:8]}"
-        print(msg, flush=True)
-        logger.info(msg)
+        inherited_root = self._resolve_root_agent_name(invocation_context) if is_nested else None
+        root_name = self._register_agent_tree(
+            getattr(invocation_context, "agent", None),
+            root_name=inherited_root,
+            parent_name=inherited_root,
+        )
+        self._record_bounded_ts(self._invocation_scopes, raw_turn, (turn_id, session_id, root_name))
+
+        if not is_nested:
+            CostTracker.start_turn(turn_id=turn_id, session_id=session_id, root_agent_name=root_name)
+            self._record_bounded_ts(self._run_start_ns, turn_id, time.perf_counter_ns())
+            msg = f"[FinOps] Initialized cost tracking: turn={turn_id[:8]} session={session_id[:8]}"
+            print(msg, flush=True)
+            logger.info(msg)
 
         # Pre-flight Budget Guard check: Halt or downgrade if session is already over budget
         is_exceeded, reason, status = CostTracker.check_budget(run_id=turn_id, session_id=session_id)
@@ -609,9 +812,16 @@ class FinOpsCostPlugin(BasePlugin):
     def _clear_turn_ephemeral_state(self, turn_id: str) -> None:
         """Cleans up turn-scoped downgrade and server-side grounding deduplication entries at turn end."""
         self._downgraded_turns.pop(turn_id, None)
+        self._billed_propagated_grounding.pop(turn_id, None)
         prefix = f"{turn_id}:"
         for k in [k for k in list(self._server_grounded_turns.keys()) if k.startswith(prefix)]:
             self._server_grounded_turns.pop(k, None)
+        for sk in [
+            sk
+            for sk, sval in list(self._invocation_scopes.items())
+            if sk == turn_id or (isinstance(sval, tuple) and sval and sval[0] == turn_id)
+        ]:
+            self._invocation_scopes.pop(sk, None)
 
     def _resolve_agent_configured_model(self, ctx: Any) -> str | None:
         """Extracts a string model identifier from `ctx.agent.model` (including LiteLlm(.model) wrappers)."""
@@ -635,9 +845,10 @@ class FinOpsCostPlugin(BasePlugin):
         Blocks massive prompts (e.g., >200K tokens) or projected budget breaches at $0.00 cloud cost
         by returning an early LlmResponse ("halt") or downgrading llm_request.model in-place ("downgrade").
         """
+        raw_turn, _ = self._extract_raw_ids(callback_context)
         turn_id, session_id = self._extract_ids(callback_context)
         agent_name = self._extract_agent_name(callback_context)
-        m_key = f"{turn_id}:{agent_name}"
+        m_key = f"{raw_turn}:{agent_name}"
         self._record_bounded_ts(self._model_start_ns, m_key, time.perf_counter_ns())
         self._model_ttft_ms.pop(m_key, None)
         self._last_partial_usage.pop(m_key, None)
@@ -886,8 +1097,12 @@ class FinOpsCostPlugin(BasePlugin):
             inv_ctx = getattr(callback_context, "invocation_context", None) or getattr(callback_context, "_invocation_context", None)
             agent_obj = getattr(inv_ctx, "agent", None) if inv_ctx is not None else None
         agent_tools = getattr(agent_obj, "tools", None) if agent_obj is not None else None
+        has_direct_grounding_tool = False
+        has_propagating_agent_tool = False
         if isinstance(agent_tools, (list, tuple)):
             for t in agent_tools:
+                if self._is_delegating_agent_tool(t) and getattr(t, "propagate_grounding_metadata", False):
+                    has_propagating_agent_tool = True
                 t_type, t_fee, _ = self._classify_paid_tool(t)
                 raw_tname = getattr(t, "name", None)
                 clean_tname = raw_tname.strip().lower() if isinstance(raw_tname, str) else ""
@@ -897,16 +1112,29 @@ class FinOpsCostPlugin(BasePlugin):
                     "vertex_grounding_private",
                     "vertex_grounding_google_search",
                 ):
+                    has_direct_grounding_tool = True
                     g_tool_type = t_type
                     g_display_name = raw_tname if isinstance(raw_tname, str) and raw_tname else t_type
                     break
                 if clean_tname in self.tool_rates and any(
                     gk in clean_tname for gk in ("google_search", "enterprise_web_search", "google_maps", "vertex_search", "vertex_ai_search", "grounding")
                 ):
+                    has_direct_grounding_tool = True
                     g_tool_type = clean_tname
                     g_display_name = raw_tname or clean_tname
                     custom_override_fee = t_fee
                     break
+
+        gm_fingerprint = (
+            tuple(str(q) for q in queries) if has_queries else (),
+            len(chunks) if has_chunks else 0,
+        )
+        # Guard against propagated `temp:_adk_grounding_metadata` from `GoogleSearchAgentTool`
+        # if a parent agent carries `propagate_grounding_metadata=True` without its own built-in grounding tool.
+        if has_propagating_agent_tool and not has_direct_grounding_tool:
+            already_billed = self._billed_propagated_grounding.get(turn_id)
+            if already_billed and (id(g_meta) in already_billed or gm_fingerprint in already_billed):
+                return False
 
         if not has_queries and has_chunks and g_tool_type == "vertex_grounding_google_search":
             # Check chunk types (maps vs retrieved_context vs web)
@@ -934,6 +1162,13 @@ class FinOpsCostPlugin(BasePlugin):
         else:
             call_count = 1
 
+        billed_set = self._billed_propagated_grounding.get(turn_id)
+        if billed_set is None:
+            billed_set = set()
+            self._record_bounded_ts(self._billed_propagated_grounding, turn_id, billed_set)
+        billed_set.add(id(g_meta))
+        billed_set.add(gm_fingerprint)
+
         dedup_key = f"{turn_id}:{agent_name}:{g_tool_type}"
         prev_cnt = int(self._server_grounded_turns.get(dedup_key, 0) or 0)
         self._record_bounded_ts(self._server_grounded_turns, dedup_key, prev_cnt + 1)
@@ -955,65 +1190,73 @@ class FinOpsCostPlugin(BasePlugin):
         logger.info(msg)
         return True
 
-    def _flush_partial_usage(self, turn_id: str, session_id: str, fallback_agent_model: str | None = None) -> None:
-        """Flushes any buffered partial streaming usage or grounding for `turn_id` (on stream end or mid-stream error)."""
-        prefix = f"{turn_id}:"
-        for k in [k for k in list(self._last_partial_usage.keys()) if k.startswith(prefix)]:
-            usage, model_version = self._last_partial_usage.pop(k)
-            start_ns = self._model_start_ns.pop(k, None)
-            ttft_ms = self._model_ttft_ms.pop(k, None)
-            flushed_lat = (
-                round(max(0.0, (time.perf_counter_ns() - int(start_ns)) / 1_000_000.0), 2)
-                if start_ns is not None
-                else None
-            )
-            agent_name = k[len(prefix) :] or "root_agent"
-            resolved_model = (
-                (model_version if isinstance(model_version, str) and model_version else None)
-                or self._lookup_active_downgrade(turn_id, session_id, agent_name)
-                or fallback_agent_model
-                or self.default_model
-            )
-            p_tok, c_tok, th_tok, ca_tok, cc_tok = self._extract_usage_tokens(usage, resolved_model)
-            CostTracker.record_usage(
-                run_id=turn_id,
-                session_id=session_id,
-                model_name=resolved_model,
-                prompt_tokens=p_tok,
-                completion_tokens=c_tok,
-                latency_ms=flushed_lat,
-                ttft_ms=ttft_ms,
-                thoughts_tokens=th_tok,
-                cached_tokens=ca_tok,
-                cache_creation_tokens=cc_tok,
-                task_name=agent_name,
-                agent_name=agent_name,
-            )
-        for gk in [gk for gk in list(self._last_partial_grounding.keys()) if gk.startswith(prefix)]:
-            g_meta, cb_ctx, g_model_ver = self._last_partial_grounding.pop(gk)
-            g_agent = gk[len(prefix) :] or "root_agent"
-            g_resolved_model = (
-                (g_model_ver if isinstance(g_model_ver, str) and g_model_ver else None)
-                or self._lookup_active_downgrade(turn_id, session_id, g_agent)
-                or fallback_agent_model
-                or self.default_model
-            )
-            self._record_server_side_grounding_if_present(
-                callback_context=cb_ctx,
-                turn_id=turn_id,
-                session_id=session_id,
-                agent_name=g_agent,
-                model_name=g_resolved_model,
-                fallback_grounding=g_meta,
-            )
+    def _flush_partial_usage(
+        self,
+        turn_id: str,
+        session_id: str,
+        fallback_agent_model: str | None = None,
+        raw_turn_id: str | None = None,
+    ) -> None:
+        """Flushes any buffered partial streaming usage or grounding for `raw_turn_id` / `turn_id`."""
+        prefixes = [f"{raw_turn_id}:"] if (raw_turn_id and raw_turn_id != turn_id) else [f"{turn_id}:"]
+        for prefix in prefixes:
+            for k in [k for k in list(self._last_partial_usage.keys()) if k.startswith(prefix)]:
+                usage, model_version = self._last_partial_usage.pop(k)
+                start_ns = self._model_start_ns.pop(k, None)
+                ttft_ms = self._model_ttft_ms.pop(k, None)
+                flushed_lat = (
+                    round(max(0.0, (time.perf_counter_ns() - int(start_ns)) / 1_000_000.0), 2)
+                    if start_ns is not None
+                    else None
+                )
+                agent_name = k[len(prefix) :] or "root_agent"
+                resolved_model = (
+                    (model_version if isinstance(model_version, str) and model_version else None)
+                    or self._lookup_active_downgrade(turn_id, session_id, agent_name)
+                    or fallback_agent_model
+                    or self.default_model
+                )
+                p_tok, c_tok, th_tok, ca_tok, cc_tok = self._extract_usage_tokens(usage, resolved_model)
+                CostTracker.record_usage(
+                    run_id=turn_id,
+                    session_id=session_id,
+                    model_name=resolved_model,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    latency_ms=flushed_lat,
+                    ttft_ms=ttft_ms,
+                    thoughts_tokens=th_tok,
+                    cached_tokens=ca_tok,
+                    cache_creation_tokens=cc_tok,
+                    task_name=agent_name,
+                    agent_name=agent_name,
+                )
+            for gk in [gk for gk in list(self._last_partial_grounding.keys()) if gk.startswith(prefix)]:
+                g_meta, cb_ctx, g_model_ver = self._last_partial_grounding.pop(gk)
+                g_agent = gk[len(prefix) :] or "root_agent"
+                g_resolved_model = (
+                    (g_model_ver if isinstance(g_model_ver, str) and g_model_ver else None)
+                    or self._lookup_active_downgrade(turn_id, session_id, g_agent)
+                    or fallback_agent_model
+                    or self.default_model
+                )
+                self._record_server_side_grounding_if_present(
+                    callback_context=cb_ctx,
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    agent_name=g_agent,
+                    model_name=g_resolved_model,
+                    fallback_grounding=g_meta,
+                )
 
     async def after_model_callback(
         self, *, callback_context: CallbackContext, llm_response: LlmResponse
     ) -> LlmResponse | None:
         """Intercepts LLM responses to record token usage, server-side grounding, cost, and budget limits."""
+        raw_turn, _ = self._extract_raw_ids(callback_context)
         turn_id, session_id = self._extract_ids(callback_context)
         agent_name = self._extract_agent_name(callback_context)
-        partial_key = f"{turn_id}:{agent_name}"
+        partial_key = f"{raw_turn}:{agent_name}"
 
         usage = getattr(llm_response, "usage_metadata", None) or getattr(llm_response, "usage", None)
         if type(usage).__name__ in ("MagicMock", "Mock", "AsyncMock") and getattr(llm_response, "usage_metadata", None) is not None:
@@ -1214,6 +1457,9 @@ class FinOpsCostPlugin(BasePlugin):
         agent_name = self._extract_agent_name(tool_context)
         tool_name = getattr(tool, "name", None) or getattr(tool, "__name__", "tool")
         clean_name = str(tool_name).strip().lower()
+        is_delegating_agent = self._is_delegating_agent_tool(tool)
+        if is_delegating_agent:
+            self._pop_nested_agent_tool_scope(turn_id, agent_name, str(tool_name), tool_context)
         err_dedup_key = self._tool_timing_key(turn_id, agent_name, clean_name, tool_context)
         reg = CostTracker.get_registry()
 
@@ -1228,6 +1474,7 @@ class FinOpsCostPlugin(BasePlugin):
         custom_cost_usd: float | None = None
         provider: str | None = None
         tool_type: str | None = None
+        tool_call_count = 1
 
         # 1. Inspect explicit @billable decorator or ADK tool custom_metadata
         billable_spec = extract_billable_spec(tool)
@@ -1237,12 +1484,21 @@ class FinOpsCostPlugin(BasePlugin):
                 tool_type = (billable_spec.tool_name or clean_name).strip().lower()
                 custom_cost_usd = computed_fee
                 provider = billable_spec.provider
-        # 2. Check plugin-level tool_rates (overrides MCP skip so paid MCP tools in tool_rates are billed)
+        # 2. Check plugin-level tool_rates (overrides MCP/AgentTool skip so explicit tool_rates are billed)
         elif clean_name in self.tool_rates:
             if not is_error_tool_result(result):
                 tool_type = clean_name
                 custom_cost_usd = self.tool_rates[clean_name]
-        # 3. Skip un-decorated MCP tools unless explicitly registered outside default grounding tools
+        # 3a. Skip delegating `AgentTool` wrappers (`GoogleSearchAgentTool`, etc. with `include_plugins=True`)
+        # because `FinOpsCostPlugin` already billed the wrapped sub-agent's LLM calls and `grounding_metadata` queries.
+        elif is_delegating_agent:
+            if (
+                clean_name in reg.registered_tools
+                and clean_name not in _GOOGLE_GROUNDING_TOOLS
+                and not is_error_tool_result(result)
+            ):
+                tool_type = clean_name
+        # 3b. Skip un-decorated MCP tools unless explicitly registered outside default grounding tools
         elif "mcp" in tool_module or "mcp" in tool_class_name:
             if (
                 clean_name in reg.registered_tools
@@ -1294,6 +1550,39 @@ class FinOpsCostPlugin(BasePlugin):
             if not is_error_tool_result(result):
                 tool_type = clean_name
 
+        # If an isolated `AgentTool(..., include_plugins=False, propagate_grounding_metadata=True)` ran without plugins,
+        # inspect `temp:_adk_grounding_metadata` on `tool_context.state` to determine actual executed query count.
+        if (
+            tool_type
+            and self._is_agent_tool(tool)
+            and not is_delegating_agent
+            and getattr(tool, "propagate_grounding_metadata", False)
+        ):
+            state_obj = getattr(tool_context, "state", None)
+            if hasattr(state_obj, "get"):
+                prop_gm = state_obj.get("temp:_adk_grounding_metadata")
+                if prop_gm is None:
+                    tool_type = None
+                else:
+                    prop_queries = (
+                        prop_gm.get("web_search_queries")
+                        if isinstance(prop_gm, dict)
+                        else getattr(prop_gm, "web_search_queries", None)
+                    )
+                    sub_agent = getattr(tool, "agent", None)
+                    sub_model_raw = getattr(sub_agent, "model", None) if sub_agent is not None else None
+                    sub_model = (
+                        sub_model_raw
+                        if isinstance(sub_model_raw, str)
+                        else getattr(sub_model_raw, "model", None)
+                    )
+                    if (
+                        isinstance(prop_queries, (list, tuple))
+                        and len(prop_queries) > 0
+                        and self._is_per_query_grounding_model(sub_model if isinstance(sub_model, str) else None)
+                    ):
+                        tool_call_count = len(prop_queries)
+
         # Deduplicate against server-side grounding_metadata already recorded in after_model_callback
         if tool_type:
             g_dedup_key = f"{turn_id}:{agent_name}:{tool_type}"
@@ -1310,7 +1599,7 @@ class FinOpsCostPlugin(BasePlugin):
                 run_id=turn_id,
                 session_id=session_id,
                 tool_name=tool_type,
-                count=1,
+                count=tool_call_count,
                 task_name=str(tool_name),
                 custom_cost_usd=custom_cost_usd,
                 latency_ms=tool_latency_ms,
@@ -1373,7 +1662,7 @@ class FinOpsCostPlugin(BasePlugin):
                         )
                     elif self.on_budget_exceeded == "downgrade" and self.fallback_model:
                         self._record_downgrade(status.get("scope"), turn_id, session_id, agent_name)
-        elif tool_latency_ms is not None and tool_latency_ms > 0:
+        elif not is_delegating_agent and tool_latency_ms is not None and tool_latency_ms > 0:
             CostTracker.record_tool_latency(
                 run_id=turn_id,
                 session_id=session_id,
@@ -1388,12 +1677,18 @@ class FinOpsCostPlugin(BasePlugin):
         self, *, invocation_context: InvocationContext
     ) -> None:
         """Gathers cumulative FinOps summary and persists it into ADK session state."""
+        is_nested = self._is_nested_invocation(invocation_context)
+        raw_turn, _ = self._extract_raw_ids(invocation_context)
         turn_id, session_id = self._extract_ids(invocation_context)
         self._flush_partial_usage(
             turn_id=turn_id,
             session_id=session_id,
             fallback_agent_model=self._resolve_agent_configured_model(invocation_context),
+            raw_turn_id=raw_turn,
         )
+        if is_nested:
+            self._invocation_scopes.pop(raw_turn, None)
+            return None
         self._clear_turn_ephemeral_state(turn_id)
 
         run_start_ns = self._run_start_ns.pop(turn_id, None)
@@ -1542,13 +1837,19 @@ class FinOpsCostPlugin(BasePlugin):
         error: Exception,
     ) -> LlmResponse | None:
         """Captures unhandled LLM model execution errors, flushes streamed tokens, and marks the turn/session as error."""
+        raw_turn, _ = self._extract_raw_ids(callback_context)
         turn_id, session_id = self._extract_ids(callback_context)
         req_model = getattr(llm_request, "model", None) if llm_request is not None else None
         fallback_m = (
             (req_model if isinstance(req_model, str) and req_model else None)
             or self._resolve_agent_configured_model(callback_context)
         )
-        self._flush_partial_usage(turn_id=turn_id, session_id=session_id, fallback_agent_model=fallback_m)
+        self._flush_partial_usage(
+            turn_id=turn_id,
+            session_id=session_id,
+            fallback_agent_model=fallback_m,
+            raw_turn_id=raw_turn,
+        )
         err_status = "budget_exceeded" if isinstance(error, BudgetExceededError) else "error"
         err_msg = str(error) if isinstance(error, BudgetExceededError) else f"{type(error).__name__}: {error}"
         CostTracker.record_task_status(
@@ -1578,6 +1879,9 @@ class FinOpsCostPlugin(BasePlugin):
         agent_name = self._extract_agent_name(tool_context)
         tool_name = getattr(tool, "name", None) or getattr(tool, "__name__", "tool")
         clean_name = str(tool_name).strip().lower()
+        is_delegating_agent = self._is_delegating_agent_tool(tool)
+        if is_delegating_agent:
+            self._pop_nested_agent_tool_scope(turn_id, agent_name, str(tool_name), tool_context)
         tool_latency_ms = self._pop_tool_elapsed_ms(turn_id, agent_name, str(tool_name), tool_context)
         billable_spec = extract_billable_spec(tool)
         charged = False
@@ -1600,7 +1904,7 @@ class FinOpsCostPlugin(BasePlugin):
                     provider=billable_spec.provider,
                 )
                 charged = True
-        if not charged and tool_latency_ms is not None and tool_latency_ms > 0:
+        if not charged and not is_delegating_agent and tool_latency_ms is not None and tool_latency_ms > 0:
             CostTracker.record_tool_latency(
                 run_id=turn_id,
                 session_id=session_id,
@@ -1635,12 +1939,18 @@ class FinOpsCostPlugin(BasePlugin):
         error: Exception,
     ) -> None:
         """Automatically records wasted spend and flushes telemetry when an unhandled exception escapes the ADK Runner."""
+        is_nested = self._is_nested_invocation(invocation_context)
+        raw_turn, _ = self._extract_raw_ids(invocation_context)
         turn_id, session_id = self._extract_ids(invocation_context)
         self._flush_partial_usage(
             turn_id=turn_id,
             session_id=session_id,
             fallback_agent_model=self._resolve_agent_configured_model(invocation_context),
+            raw_turn_id=raw_turn,
         )
+        if is_nested:
+            self._invocation_scopes.pop(raw_turn, None)
+            return None
         self._clear_turn_ephemeral_state(turn_id)
         run_start_ns = self._run_start_ns.pop(turn_id, None)
         if run_start_ns is not None:

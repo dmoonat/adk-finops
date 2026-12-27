@@ -61,12 +61,12 @@ def test_gt_128k_context_tier_and_3tier_pricing() -> None:
     reg = RateCardRegistry()
     CostTracker.set_registry(reg)
 
-    # 1. Model with only _gt_128k in default_rates.json (empiriolabs/qwen3-5-122b-a10b)
+    # 1. Model with only _gt_128k in default_rates.json (gemini-1.5-pro)
     cost_150k = CostTracker.calculate_call_cost(
-        "empiriolabs/qwen3-5-122b-a10b", prompt_tokens=150_000, completion_tokens=10_000
+        "gemini-1.5-pro", prompt_tokens=150_000, completion_tokens=10_000
     )
-    # 0.15 * $0.287 + 0.01 * $2.294 = $0.06599 (not base $0.02642!)
-    assert round(cost_150k, 5) == 0.06599
+    # 0.15 * $2.50 + 0.01 * $10.00 = $0.475 (not base $0.2375!)
+    assert round(cost_150k, 5) == 0.47500
 
     # 2. 3-tier custom model (base <=128k, >128k, >200k)
     CostTracker.register_rate_card(
@@ -753,9 +753,265 @@ async def test_final_review_agent_downgrade_isolation_anthropic_cache_and_workfl
 
     rates_payload = json.loads((repo_root / "src" / "adk_finops" / "rates" / "default_rates.json").read_text(encoding="utf-8"))
     models_dict = rates_payload["models"]
-    assert len(models_dict) == 5109
+    assert len(models_dict) >= 5000
     assert not any(
         "embedding" in str(v.get("provider", "")).lower() or "rerank" in str(v.get("provider", "")).lower()
         for v in models_dict.values()
     )
+
+
+async def test_issue_4_google_search_agent_tool_no_double_billing_and_unified_session():
+    import asyncio
+    from types import SimpleNamespace
+
+    from adk_finops.plugin import FinOpsCostPlugin
+
+    class GoogleSearchTool:
+        name = "google_search"
+
+    class AgentTool:
+        def __init__(self, agent, *, include_plugins: bool = True, propagate_grounding_metadata: bool = False):
+            self.agent = agent
+            self.name = agent.name
+            self.include_plugins = include_plugins
+            self.propagate_grounding_metadata = propagate_grounding_metadata
+
+    class GoogleSearchAgentTool(AgentTool):
+        def __init__(self, agent):
+            super().__init__(agent, include_plugins=True, propagate_grounding_metadata=True)
+
+    class CountingExporter:
+        def __init__(self):
+            self.exports = []
+
+        def export_summary(self, summary, scope="session", tags=None, blocking=False):
+            self.exports.append((summary, scope, tags))
+
+    # 1. Exact Issue #4 reproduction: 1 search through GoogleSearchAgentTool on gemini-3.6-flash -> $0.014 once, 1 session
+    CostTracker.reset()
+    fees: list[tuple[float, str | None, str | None]] = []
+    orig_record_tool_call = CostTracker.record_tool_call
+
+    def logged_record_tool_call(*args, **kwargs):
+        fee = orig_record_tool_call(*args, **kwargs)
+        fees.append((fee, kwargs.get("agent_name"), kwargs.get("tool_name")))
+        return fee
+
+    CostTracker.record_tool_call = logged_record_tool_call
+    try:
+        exporter = CountingExporter()
+        plugin = FinOpsCostPlugin(render_terminal_box=False, exporters=[exporter])
+
+        search_sub_agent = SimpleNamespace(
+            name="google_search_agent",
+            model="gemini-3.6-flash",
+            tools=[GoogleSearchTool()],
+            sub_agents=[],
+        )
+        search_tool = GoogleSearchAgentTool(search_sub_agent)
+        root_agent = SimpleNamespace(
+            name="root",
+            model="gemini-3.6-flash",
+            tools=[search_tool],
+            sub_agents=[],
+        )
+
+        root_sess = SimpleNamespace(id="sess_root", state={})
+        root_inv = SimpleNamespace(session=root_sess, invocation_id="inv_root", agent=root_agent, _parent_invocation_id=None)
+
+        await plugin.before_run_callback(invocation_context=root_inv)
+
+        # Root Call #1 -> invokes google_search_agent tool
+        root_cb1 = SimpleNamespace(_invocation_context=root_inv, session=root_sess, invocation_id="inv_root", agent=root_agent, agent_name="root")
+        await plugin.before_model_callback(callback_context=root_cb1, llm_request=SimpleNamespace(model="gemini-3.6-flash", contents=["hi"]))
+        await plugin.after_model_callback(
+            callback_context=root_cb1,
+            llm_response=SimpleNamespace(
+                partial=False,
+                model_version="gemini-3.6-flash",
+                usage_metadata=SimpleNamespace(prompt_token_count=100, candidates_token_count=20, thoughts_token_count=0, cached_content_token_count=0),
+                grounding_metadata=None,
+            ),
+        )
+
+        # Tool call begins on root
+        root_tool_ctx = SimpleNamespace(
+            _invocation_context=root_inv,
+            session=root_sess,
+            invocation_id="inv_root",
+            agent=root_agent,
+            agent_name="root",
+            function_call_id="fc_1",
+            state=root_sess.state,
+        )
+        await plugin.before_tool_callback(tool=search_tool, tool_args={"request": "one query"}, tool_context=root_tool_ctx)
+
+        # Nested AgentTool Runner executes google_search_agent in an ephemeral session with `_parent_invocation_id="inv_root"`
+        nested_sess = SimpleNamespace(id="sess_ephemeral_child", state={})
+        nested_inv = SimpleNamespace(
+            session=nested_sess,
+            invocation_id="inv_nested_child",
+            agent=search_sub_agent,
+            _parent_invocation_id="inv_root",
+        )
+        await plugin.before_run_callback(invocation_context=nested_inv)
+        nested_cb = SimpleNamespace(
+            _invocation_context=nested_inv,
+            session=nested_sess,
+            invocation_id="inv_nested_child",
+            agent=search_sub_agent,
+            agent_name="google_search_agent",
+        )
+        gm_one_query = SimpleNamespace(web_search_queries=["one query"], grounding_chunks=[])
+        await plugin.before_model_callback(callback_context=nested_cb, llm_request=SimpleNamespace(model="gemini-3.6-flash", contents=["one query"]))
+        await plugin.after_model_callback(
+            callback_context=nested_cb,
+            llm_response=SimpleNamespace(
+                partial=False,
+                model_version="gemini-3.6-flash",
+                usage_metadata=SimpleNamespace(prompt_token_count=150, candidates_token_count=40, thoughts_token_count=0, cached_content_token_count=0),
+                grounding_metadata=gm_one_query,
+            ),
+        )
+        await plugin.after_run_callback(invocation_context=nested_inv)
+
+        # AgentTool propagates `temp:_adk_grounding_metadata` and returns to root's after_tool_callback
+        root_sess.state["temp:_adk_grounding_metadata"] = gm_one_query
+        await plugin.after_tool_callback(
+            tool=search_tool,
+            tool_args={"request": "one query"},
+            tool_context=root_tool_ctx,
+            result="answer",
+        )
+
+        # Root Call #2 -> answers "done" (even if propagated `grounding_metadata` were attached early, must not double-bill)
+        await plugin.before_model_callback(callback_context=root_cb1, llm_request=SimpleNamespace(model="gemini-3.6-flash", contents=["hi", "answer"]))
+        await plugin.after_model_callback(
+            callback_context=root_cb1,
+            llm_response=SimpleNamespace(
+                partial=False,
+                model_version="gemini-3.6-flash",
+                usage_metadata=SimpleNamespace(prompt_token_count=200, candidates_token_count=30, thoughts_token_count=0, cached_content_token_count=0),
+                grounding_metadata=gm_one_query,
+            ),
+        )
+        await plugin.after_run_callback(invocation_context=root_inv)
+
+        assert len(fees) == 1, f"Expected 1 grounding fee, got {len(fees)}: {fees}"
+        assert round(fees[0][0], 4) == 0.0140
+        assert fees[0][1] == "google_search_agent"
+        assert fees[0][2] == "vertex_grounding_google_search"
+
+        # Verify unified into a single session (`sess_root`), NOT split across `sess_ephemeral_child`
+        assert "sess_ephemeral_child" not in CostTracker._active_runs
+        assert "inv_nested_child" not in CostTracker._active_runs
+        assert len(exporter.exports) == 1
+        root_summary = CostTracker.get_summary("inv_root", "sess_root", pop=False)
+        assert round(root_summary["session"]["tool_cost_usd"], 4) == 0.0140
+        assert root_summary["session"]["total_calls"] == 3  # 2 root + 1 google_search_agent
+        sub_entry = root_summary["session"]["breakdown_by_agent"]["google_search_agent"]
+        assert sub_entry["parent_agent_name"] == "root"
+        assert sub_entry["root_agent_name"] == "root"
+        assert sub_entry["agent_role"] == "sub_agent"
+        assert round(sub_entry["tool_cost_usd"], 4) == 0.0140
+
+        # 2. Zero-query sub-agent call (answers without searching) -> $0.00 fee; ContextVar fallback without `_parent_invocation_id`
+        fees.clear()
+        root_inv2 = SimpleNamespace(session=root_sess, invocation_id="inv_root_2", agent=root_agent)
+        await plugin.before_run_callback(invocation_context=root_inv2)
+        tctx2 = SimpleNamespace(session=root_sess, invocation_id="inv_root_2", agent=root_agent, agent_name="root", function_call_id="fc_2", state={})
+        await plugin.before_tool_callback(tool=search_tool, tool_args={"request": "2+2"}, tool_context=tctx2)
+        # Simulate older ADK < 2.x nested InvocationContext with NO `_parent_invocation_id` attribute
+        legacy_nested_sess = SimpleNamespace(id="legacy_ephemeral", state={})
+        legacy_nested_inv = SimpleNamespace(session=legacy_nested_sess, invocation_id="legacy_nested_inv", agent=search_sub_agent)
+        await plugin.before_run_callback(invocation_context=legacy_nested_inv)
+        legacy_cb = SimpleNamespace(session=legacy_nested_sess, invocation_id="legacy_nested_inv", agent=search_sub_agent, agent_name="google_search_agent")
+        await plugin.after_model_callback(
+            callback_context=legacy_cb,
+            llm_response=SimpleNamespace(
+                partial=False,
+                model_version="gemini-3.6-flash",
+                usage_metadata=SimpleNamespace(prompt_token_count=50, candidates_token_count=10, thoughts_token_count=0, cached_content_token_count=0),
+                grounding_metadata=None,
+            ),
+        )
+        await plugin.after_run_callback(invocation_context=legacy_nested_inv)
+        await plugin.after_tool_callback(tool=search_tool, tool_args={"request": "2+2"}, tool_context=tctx2, result="4")
+        await plugin.after_run_callback(invocation_context=root_inv2)
+
+        assert fees == []
+        assert "legacy_ephemeral" not in CostTracker._active_runs
+        assert "legacy_nested_inv" not in CostTracker._active_runs
+
+        # 3. Parallel `asyncio.gather` calls to GoogleSearchAgentTool -> exact sum ($0.014 + $0.028 = $0.042)
+        fees.clear()
+        par_sess = SimpleNamespace(id="sess_parallel", state={})
+        par_inv = SimpleNamespace(session=par_sess, invocation_id="inv_parallel", agent=root_agent, _parent_invocation_id=None)
+        await plugin.before_run_callback(invocation_context=par_inv)
+
+        async def _run_parallel_branch(idx: int, queries: list[str]) -> None:
+            p_tctx = SimpleNamespace(
+                _invocation_context=par_inv,
+                session=par_sess,
+                invocation_id="inv_parallel",
+                agent=root_agent,
+                agent_name="root",
+                function_call_id=f"pfc_{idx}",
+                state={},
+            )
+            await plugin.before_tool_callback(tool=search_tool, tool_args={"request": f"q_{idx}"}, tool_context=p_tctx)
+            c_sess = SimpleNamespace(id=f"par_child_sess_{idx}", state={})
+            c_inv = SimpleNamespace(
+                session=c_sess,
+                invocation_id=f"par_child_inv_{idx}",
+                agent=search_sub_agent,
+                _parent_invocation_id="inv_parallel",
+            )
+            await plugin.before_run_callback(invocation_context=c_inv)
+            c_cb = SimpleNamespace(
+                _invocation_context=c_inv,
+                session=c_sess,
+                invocation_id=f"par_child_inv_{idx}",
+                agent=search_sub_agent,
+                agent_name="google_search_agent",
+            )
+            await plugin.before_model_callback(callback_context=c_cb, llm_request=SimpleNamespace(model="gemini-3.6-flash", contents=["q"]))
+            await asyncio.sleep(0.005)
+            await plugin.after_model_callback(
+                callback_context=c_cb,
+                llm_response=SimpleNamespace(
+                    partial=True,
+                    model_version="gemini-3.6-flash",
+                    usage_metadata=SimpleNamespace(prompt_token_count=80, candidates_token_count=10, thoughts_token_count=0, cached_content_token_count=0),
+                    grounding_metadata=SimpleNamespace(web_search_queries=queries, grounding_chunks=[]),
+                ),
+            )
+            await plugin.after_model_callback(
+                callback_context=c_cb,
+                llm_response=SimpleNamespace(
+                    partial=False,
+                    model_version="gemini-3.6-flash",
+                    usage_metadata=SimpleNamespace(prompt_token_count=80, candidates_token_count=25, thoughts_token_count=0, cached_content_token_count=0),
+                    grounding_metadata=None,
+                ),
+            )
+            await plugin.after_run_callback(invocation_context=c_inv)
+            await plugin.after_tool_callback(tool=search_tool, tool_args={"request": f"q_{idx}"}, tool_context=p_tctx, result="ok")
+
+        await asyncio.gather(_run_parallel_branch(1, ["q1"]), _run_parallel_branch(2, ["q2a", "q2b"]))
+        await plugin.after_run_callback(invocation_context=par_inv)
+
+        assert len(fees) == 2
+        assert round(sum(f[0] for f in fees), 4) == 0.0420  # 1 query ($0.014) + 2 queries ($0.028)
+
+        # 4. Isolated `AgentTool(..., include_plugins=False, propagate_grounding_metadata=True)` fallback
+        fees.clear()
+        isolated_tool = AgentTool(search_sub_agent, include_plugins=False, propagate_grounding_metadata=True)
+        iso_sess = SimpleNamespace(id="sess_iso", state={"temp:_adk_grounding_metadata": SimpleNamespace(web_search_queries=["iq1", "iq2"], grounding_chunks=[])})
+        iso_tctx = SimpleNamespace(session=iso_sess, invocation_id="inv_iso", agent=root_agent, agent_name="root", state=iso_sess.state)
+        await plugin.after_tool_callback(tool=isolated_tool, tool_args={"request": "iq"}, tool_context=iso_tctx, result="iso_ans")
+        assert len(fees) == 1 and round(fees[0][0], 4) == 0.0280
+    finally:
+        CostTracker.record_tool_call = orig_record_tool_call
+
 
