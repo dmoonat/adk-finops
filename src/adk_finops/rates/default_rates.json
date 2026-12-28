@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "version": "2026.09",
-  "last_updated_utc": "2026-12-21T13:55:00.428036+00:00",
+  "last_updated_utc": "2026-12-28T15:15:11.114317+00:00",
   "source_urls": [
     "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -10029,10 +10029,10 @@
     },
     "bedrock_mantle/openai.gpt-daybreak-blue-5.6-sol": {
       "provider": "bedrock",
-      "input_per_1m": 4.4,
-      "output_per_1m": 22.0,
-      "cached_input_per_1m": 0.44,
-      "cache_creation_per_1m": 5.5
+      "input_per_1m": 5.5,
+      "output_per_1m": 33.0,
+      "cached_input_per_1m": 0.55,
+      "cache_creation_per_1m": 6.875
     },
     "bedrock_mantle/openai.gpt-daybreak-blue-6-luna": {
       "provider": "bedrock",
@@ -11320,24 +11320,24 @@
     },
     "coralbricks/deepseek-v4.1-flash": {
       "provider": "coralbricks",
-      "input_per_1m": 0.01,
-      "output_per_1m": 1.2,
-      "cached_input_per_1m": 0.0,
-      "cache_creation_per_1m": 0.09
+      "input_per_1m": 0.19,
+      "output_per_1m": 0.6,
+      "cached_input_per_1m": 0.008,
+      "cache_creation_per_1m": 0.19
     },
     "coralbricks/deepseek-v4.1-flash-fast": {
       "provider": "coralbricks",
-      "input_per_1m": 0.01,
-      "output_per_1m": 1.2,
-      "cached_input_per_1m": 0.0,
-      "cache_creation_per_1m": 0.09
+      "input_per_1m": 0.325,
+      "output_per_1m": 1.3,
+      "cached_input_per_1m": 0.0065,
+      "cache_creation_per_1m": 0.325
     },
     "coralbricks/deepseek-v4.1-flash-fast-fp4": {
       "provider": "coralbricks",
-      "input_per_1m": 0.01,
-      "output_per_1m": 1.2,
-      "cached_input_per_1m": 0.0,
-      "cache_creation_per_1m": 0.09
+      "input_per_1m": 0.325,
+      "output_per_1m": 1.3,
+      "cached_input_per_1m": 0.0065,
+      "cache_creation_per_1m": 0.325
     },
     "coralbricks/glm-5.3": {
       "provider": "coralbricks",
@@ -13365,7 +13365,7 @@
       "provider": "empiriolabs",
       "input_per_1m": 0.2,
       "output_per_1m": 0.8,
-      "cached_input_per_1m": 0.02
+      "cached_input_per_1m": 0.006
     },
     "empiriolabs/deepseek-v4-flash-0731": {
       "provider": "empiriolabs",
@@ -13461,7 +13461,7 @@
       "provider": "empiriolabs",
       "input_per_1m": 1.4,
       "output_per_1m": 4.4,
-      "cached_input_per_1m": 1.4
+      "cached_input_per_1m": 0.26
     },
     "empiriolabs/glm-5-2:variant1": {
       "provider": "empiriolabs",
@@ -13485,7 +13485,7 @@
       "provider": "empiriolabs",
       "input_per_1m": 0.075,
       "output_per_1m": 0.25,
-      "cached_input_per_1m": 0.075
+      "cached_input_per_1m": 0.0675
     },
     "empiriolabs/kimi-k2-6": {
       "provider": "empiriolabs",
@@ -13497,7 +13497,7 @@
       "provider": "empiriolabs",
       "input_per_1m": 0.95,
       "output_per_1m": 4.0,
-      "cached_input_per_1m": 0.22
+      "cached_input_per_1m": 0.19
     },
     "empiriolabs/kimi-k2-7-code-highspeed": {
       "provider": "empiriolabs",
@@ -13627,15 +13627,15 @@
     },
     "empiriolabs/perplexity-advanced-deep-research": {
       "provider": "empiriolabs",
-      "input_per_1m": 12.0,
-      "output_per_1m": 60.0,
-      "cached_input_per_1m": 12.0
+      "input_per_1m": 3.0,
+      "output_per_1m": 12.0,
+      "cached_input_per_1m": 0.15
     },
     "empiriolabs/perplexity-deep-research": {
       "provider": "empiriolabs",
-      "input_per_1m": 4.8,
-      "output_per_1m": 19.0,
-      "cached_input_per_1m": 4.8
+      "input_per_1m": 3.0,
+      "output_per_1m": 12.0,
+      "cached_input_per_1m": 0.15
     },
     "empiriolabs/perplexity-pro-search": {
       "provider": "empiriolabs",
@@ -17971,10 +17971,10 @@
     },
     "global.openai.gpt-daybreak-blue-5.6-sol": {
       "provider": "bedrock",
-      "input_per_1m": 4.0,
-      "output_per_1m": 20.0,
-      "cached_input_per_1m": 0.4,
-      "cache_creation_per_1m": 5.0
+      "input_per_1m": 5.0,
+      "output_per_1m": 30.0,
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
     },
     "global.openai.gpt-daybreak-blue-6-luna": {
       "provider": "bedrock",
@@ -19999,21 +19999,21 @@
     },
     "inferenceapis/deepseek-ai/DeepSeek-V4-Pro": {
       "provider": "inferenceapis",
-      "input_per_1m": 1.72,
-      "output_per_1m": 5.15,
-      "cached_input_per_1m": 0.17
+      "input_per_1m": 1.7,
+      "output_per_1m": 3.4,
+      "cached_input_per_1m": 0.13
     },
     "inferenceapis/deepseek-ai/DeepSeek-V4-Pro-0813": {
       "provider": "inferenceapis",
-      "input_per_1m": 1.72,
-      "output_per_1m": 5.15,
-      "cached_input_per_1m": 0.17
+      "input_per_1m": 1.7,
+      "output_per_1m": 3.4,
+      "cached_input_per_1m": 0.13
     },
     "inferenceapis/deepseek-ai/DeepSeek-V4.1-Flash": {
       "provider": "inferenceapis",
-      "input_per_1m": 0.4,
-      "output_per_1m": 1.6,
-      "cached_input_per_1m": 0.01
+      "input_per_1m": 0.13,
+      "output_per_1m": 0.39,
+      "cached_input_per_1m": 0.004
     },
     "inferenceapis/deepseek-chat": {
       "provider": "inferenceapis",
@@ -20023,9 +20023,9 @@
     },
     "inferenceapis/deepseek-flash": {
       "provider": "inferenceapis",
-      "input_per_1m": 0.4,
-      "output_per_1m": 1.6,
-      "cached_input_per_1m": 0.01
+      "input_per_1m": 0.13,
+      "output_per_1m": 0.39,
+      "cached_input_per_1m": 0.004
     },
     "inferenceapis/deepseek-reasoner": {
       "provider": "inferenceapis",
@@ -20047,20 +20047,20 @@
     },
     "inferenceapis/deepseek-v4-pro": {
       "provider": "inferenceapis",
-      "input_per_1m": 1.72,
-      "output_per_1m": 5.15,
-      "cached_input_per_1m": 0.17
+      "input_per_1m": 1.7,
+      "output_per_1m": 3.4,
+      "cached_input_per_1m": 0.13
     },
     "inferenceapis/deepseek-v4.1-flash": {
       "provider": "inferenceapis",
-      "input_per_1m": 0.4,
-      "output_per_1m": 1.6,
-      "cached_input_per_1m": 0.01
+      "input_per_1m": 0.13,
+      "output_per_1m": 0.39,
+      "cached_input_per_1m": 0.004
     },
     "inferenceapis/glm-5.3": {
       "provider": "inferenceapis",
-      "input_per_1m": 1.82,
-      "output_per_1m": 5.72,
+      "input_per_1m": 1.64,
+      "output_per_1m": 5.15,
       "cached_input_per_1m": 0.34
     },
     "inferenceapis/glm-5.3-flash": {
@@ -20071,9 +20071,9 @@
     },
     "inferenceapis/gpt-oss-120b": {
       "provider": "inferenceapis",
-      "input_per_1m": 0.2,
-      "output_per_1m": 0.8,
-      "cached_input_per_1m": 0.2
+      "input_per_1m": 0.05,
+      "output_per_1m": 0.22,
+      "cached_input_per_1m": 0.03
     },
     "inferenceapis/gpt-oss-20b": {
       "provider": "inferenceapis",
@@ -20155,9 +20155,9 @@
     },
     "inferenceapis/openai/gpt-oss-120b": {
       "provider": "inferenceapis",
-      "input_per_1m": 0.2,
-      "output_per_1m": 0.8,
-      "cached_input_per_1m": 0.2
+      "input_per_1m": 0.05,
+      "output_per_1m": 0.22,
+      "cached_input_per_1m": 0.03
     },
     "inferenceapis/openai/gpt-oss-20b": {
       "provider": "inferenceapis",
@@ -20185,8 +20185,8 @@
     },
     "inferenceapis/zai-org/GLM-5.3": {
       "provider": "inferenceapis",
-      "input_per_1m": 1.82,
-      "output_per_1m": 5.72,
+      "input_per_1m": 1.64,
+      "output_per_1m": 5.15,
       "cached_input_per_1m": 0.34
     },
     "inferenceapis/zai-org/GLM-5.3-Flash": {
@@ -21892,7 +21892,7 @@
       "provider": "mistral",
       "input_per_1m": 1.4,
       "output_per_1m": 4.4,
-      "cached_input_per_1m": 0.14
+      "cached_input_per_1m": 0.18
     },
     "mistral/zai-glm-latest": {
       "provider": "mistral",
@@ -24381,7 +24381,8 @@
       "provider": "perplexity",
       "input_per_1m": 1.0,
       "output_per_1m": 5.0,
-      "cached_input_per_1m": 0.1
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 1.25
     },
     "perplexity/anthropic/claude-haiku-5-5": {
       "provider": "perplexity",
@@ -24394,31 +24395,36 @@
       "provider": "perplexity",
       "input_per_1m": 5.0,
       "output_per_1m": 25.0,
-      "cached_input_per_1m": 0.5
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
     },
     "perplexity/anthropic/claude-opus-4-6": {
       "provider": "perplexity",
       "input_per_1m": 5.0,
       "output_per_1m": 25.0,
-      "cached_input_per_1m": 0.5
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
     },
     "perplexity/anthropic/claude-opus-4-7": {
       "provider": "perplexity",
       "input_per_1m": 5.0,
       "output_per_1m": 25.0,
-      "cached_input_per_1m": 0.5
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
     },
     "perplexity/anthropic/claude-opus-4-8": {
       "provider": "perplexity",
       "input_per_1m": 5.0,
       "output_per_1m": 25.0,
-      "cached_input_per_1m": 0.5
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
     },
     "perplexity/anthropic/claude-opus-5": {
       "provider": "perplexity",
       "input_per_1m": 5.0,
       "output_per_1m": 25.0,
-      "cached_input_per_1m": 0.5
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
     },
     "perplexity/anthropic/claude-opus-5-5": {
       "provider": "perplexity",
@@ -24431,19 +24437,22 @@
       "provider": "perplexity",
       "input_per_1m": 3.0,
       "output_per_1m": 15.0,
-      "cached_input_per_1m": 0.3
+      "cached_input_per_1m": 0.3,
+      "cache_creation_per_1m": 3.75
     },
     "perplexity/anthropic/claude-sonnet-4-6": {
       "provider": "perplexity",
       "input_per_1m": 3.0,
       "output_per_1m": 15.0,
-      "cached_input_per_1m": 0.3
+      "cached_input_per_1m": 0.3,
+      "cache_creation_per_1m": 3.75
     },
     "perplexity/anthropic/claude-sonnet-5": {
       "provider": "perplexity",
       "input_per_1m": 2.0,
       "output_per_1m": 10.0,
-      "cached_input_per_1m": 0.2
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 2.5
     },
     "perplexity/anthropic/claude-sonnet-5-5": {
       "provider": "perplexity",
@@ -28832,10 +28841,10 @@
     },
     "us.openai.gpt-daybreak-blue-5.6-sol": {
       "provider": "bedrock",
-      "input_per_1m": 4.4,
-      "output_per_1m": 22.0,
-      "cached_input_per_1m": 0.44,
-      "cache_creation_per_1m": 5.5
+      "input_per_1m": 5.5,
+      "output_per_1m": 33.0,
+      "cached_input_per_1m": 0.55,
+      "cache_creation_per_1m": 6.875
     },
     "us.openai.gpt-daybreak-blue-6-luna": {
       "provider": "bedrock",
@@ -30873,8 +30882,8 @@
     },
     "wandb/Qwen/Qwen3.8-27B": {
       "provider": "wandb",
-      "input_per_1m": 0.4,
-      "output_per_1m": 3.0,
+      "input_per_1m": 0.2,
+      "output_per_1m": 1.25,
       "cached_input_per_1m": 0.15
     },
     "wandb/deepseek-ai/DeepSeek-V3.1": {
@@ -30891,9 +30900,9 @@
     },
     "wandb/deepseek-ai/DeepSeek-V4-Flash-0731": {
       "provider": "wandb",
-      "input_per_1m": 0.13,
-      "output_per_1m": 0.27,
-      "cached_input_per_1m": 0.05
+      "input_per_1m": 0.06,
+      "output_per_1m": 0.18,
+      "cached_input_per_1m": 0.015
     },
     "wandb/deepseek-ai/DeepSeek-V4-Pro": {
       "provider": "wandb",
@@ -30903,7 +30912,7 @@
     },
     "wandb/deepseek-ai/DeepSeek-V4-Pro-0813": {
       "provider": "wandb",
-      "input_per_1m": 1.31,
+      "input_per_1m": 1.27,
       "output_per_1m": 3.96,
       "cached_input_per_1m": 0.044
     },
@@ -30916,7 +30925,7 @@
     "wandb/deepseek-ai/DeepSeek-V4.1-Flash-1017": {
       "provider": "wandb",
       "input_per_1m": 0.3,
-      "output_per_1m": 1.2,
+      "output_per_1m": 0.6,
       "cached_input_per_1m": 0.006
     },
     "wandb/google/gemma-4-26B-A4B-it": {
@@ -30987,9 +30996,9 @@
     },
     "wandb/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B": {
       "provider": "wandb",
-      "input_per_1m": 0.07,
-      "output_per_1m": 0.2,
-      "cached_input_per_1m": 0.04
+      "input_per_1m": 0.05,
+      "output_per_1m": 0.16,
+      "cached_input_per_1m": 0.01
     },
     "wandb/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B": {
       "provider": "wandb",
@@ -31011,7 +31020,7 @@
     },
     "wandb/reflection/Beam-1.0-501B-A23B": {
       "provider": "wandb",
-      "input_per_1m": 0.3,
+      "input_per_1m": 0.26,
       "output_per_1m": 1.0,
       "cached_input_per_1m": 0.04
     },
@@ -32269,8 +32278,8 @@
     "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex": {
       "provider": "fireworks_ai",
       "input_per_1m": 0.075,
-      "output_per_1m": 0.3,
-      "cached_input_per_1m": 0.0015
+      "output_per_1m": 0.6,
+      "cached_input_per_1m": 0.0
     },
     "in.anthropic.claude-haiku-5-5": {
       "provider": "bedrock",
@@ -32321,17 +32330,17 @@
     },
     "azure/eu/gpt-6.3-astra": {
       "provider": "azure",
-      "input_per_1m": 8.8,
-      "output_per_1m": 44.0,
-      "cached_input_per_1m": 0.44,
-      "cache_creation_per_1m": 11.0
+      "input_per_1m": 9.6,
+      "output_per_1m": 48.0,
+      "cached_input_per_1m": 0.48,
+      "cache_creation_per_1m": 12.0
     },
     "azure/apac/gpt-6.3-astra": {
       "provider": "azure",
-      "input_per_1m": 8.8,
-      "output_per_1m": 44.0,
-      "cached_input_per_1m": 0.44,
-      "cache_creation_per_1m": 11.0
+      "input_per_1m": 9.6,
+      "output_per_1m": 48.0,
+      "cached_input_per_1m": 0.48,
+      "cache_creation_per_1m": 12.0
     },
     "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast": {
       "provider": "baseten",
@@ -32347,9 +32356,9 @@
     },
     "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-spot": {
       "provider": "together_ai",
-      "input_per_1m": 0.06,
-      "output_per_1m": 0.24,
-      "cached_input_per_1m": 0.0012
+      "input_per_1m": 0.075,
+      "output_per_1m": 0.3,
+      "cached_input_per_1m": 0.0015
     },
     "fireworks_ai/accounts/fireworks/models/minimax-m4": {
       "provider": "fireworks_ai",
@@ -32405,8 +32414,8 @@
     "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot": {
       "provider": "fireworks_ai",
       "input_per_1m": 0.0375,
-      "output_per_1m": 0.15,
-      "cached_input_per_1m": 0.00075
+      "output_per_1m": 0.3,
+      "cached_input_per_1m": 0.0
     },
     "vertex_ai/gemini-helium": {
       "provider": "google",
@@ -32441,9 +32450,1443 @@
     },
     "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-ultrafast": {
       "provider": "fireworks_ai",
+      "input_per_1m": 0.375,
+      "output_per_1m": 1.25,
+      "cached_input_per_1m": 0.075
+    },
+    "abliteration/abliterated-model-large-flash-v2": {
+      "provider": "abliteration",
+      "input_per_1m": 1.0,
+      "output_per_1m": 2.0,
+      "cached_input_per_1m": 0.1
+    },
+    "abliteration/arlen-1": {
+      "provider": "abliteration",
+      "input_per_1m": 3.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.3
+    },
+    "cysuo/deepseek-v4-flash-0731": {
+      "provider": "cysuo",
+      "input_per_1m": 0.447414,
+      "output_per_1m": 1.34224,
+      "cached_input_per_1m": 0.014914
+    },
+    "cysuo/deepseek-v4-pro-0813": {
+      "provider": "cysuo",
+      "input_per_1m": 1.34224,
+      "output_per_1m": 4.02673,
+      "cached_input_per_1m": 0.044741
+    },
+    "cysuo/deepseek-v4.1-flash": {
+      "provider": "cysuo",
+      "input_per_1m": 0.298276,
+      "output_per_1m": 1.1931,
+      "cached_input_per_1m": 0.005966
+    },
+    "cysuo/deepseek-v4.1-flash-1017": {
+      "provider": "cysuo",
+      "input_per_1m": 0.298276,
+      "output_per_1m": 1.1931,
+      "cached_input_per_1m": 0.005966
+    },
+    "cysuo/ernie-5.5-flash-preview": {
+      "provider": "cysuo",
+      "input_per_1m": 0.149138,
+      "output_per_1m": 0.596552,
+      "cached_input_per_1m": 0.014914
+    },
+    "cysuo/glm-5.1": {
+      "provider": "cysuo",
+      "input_per_1m": 0.894828,
+      "output_per_1m": 3.57931,
+      "cached_input_per_1m": 0.089483
+    },
+    "cysuo/glm-5.2": {
+      "provider": "cysuo",
+      "input_per_1m": 1.1931,
+      "output_per_1m": 4.17586,
+      "cached_input_per_1m": 0.298276
+    },
+    "cysuo/glm-5.3": {
+      "provider": "cysuo",
+      "input_per_1m": 1.1931,
+      "output_per_1m": 4.17586,
+      "cached_input_per_1m": 0.298276
+    },
+    "cysuo/glm-5.3-flash": {
+      "provider": "cysuo",
+      "input_per_1m": 0.11931,
+      "output_per_1m": 0.417586,
+      "cached_input_per_1m": 0.034302
+    },
+    "friendliai/zai-org/GLM-5.4": {
+      "provider": "friendliai",
+      "input_per_1m": 1.4,
+      "output_per_1m": 4.4,
+      "cached_input_per_1m": 0.26
+    },
+    "coreweave/MiniMaxAI/MiniMax-M3": {
+      "provider": "coreweave",
+      "input_per_1m": 0.23,
+      "output_per_1m": 0.96,
+      "cached_input_per_1m": 0.05
+    },
+    "coreweave/Qwen/Qwen3.6-35B-A3B": {
+      "provider": "coreweave",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.89,
+      "cached_input_per_1m": 0.035
+    },
+    "coreweave/Qwen/Qwen3.8-27B": {
+      "provider": "coreweave",
+      "input_per_1m": 0.2,
+      "output_per_1m": 1.25,
+      "cached_input_per_1m": 0.15
+    },
+    "coreweave/Qwen/Qwen4-35B-A3B": {
+      "provider": "coreweave",
+      "input_per_1m": 0.06,
+      "output_per_1m": 0.36,
+      "cached_input_per_1m": 0.003
+    },
+    "coreweave/deepseek-ai/DeepSeek-V3.1": {
+      "provider": "coreweave",
+      "input_per_1m": 0.5,
+      "output_per_1m": 1.5,
+      "cached_input_per_1m": 0.2
+    },
+    "coreweave/deepseek-ai/DeepSeek-V4-Flash-0731": {
+      "provider": "coreweave",
+      "input_per_1m": 0.06,
+      "output_per_1m": 0.18,
+      "cached_input_per_1m": 0.015
+    },
+    "coreweave/deepseek-ai/DeepSeek-V4-Pro-0813": {
+      "provider": "coreweave",
+      "input_per_1m": 1.27,
+      "output_per_1m": 3.96,
+      "cached_input_per_1m": 0.044
+    },
+    "coreweave/deepseek-ai/DeepSeek-V4.1-Flash": {
+      "provider": "coreweave",
+      "input_per_1m": 0.13,
+      "output_per_1m": 0.59,
+      "cached_input_per_1m": 0.002
+    },
+    "coreweave/deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+      "provider": "coreweave",
+      "input_per_1m": 0.3,
+      "output_per_1m": 0.6,
+      "cached_input_per_1m": 0.006
+    },
+    "coreweave/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+      "provider": "coreweave",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "cached_input_per_1m": 0.003
+    },
+    "coreweave/google/gemma-4-26B-A4B-it": {
+      "provider": "coreweave",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.3,
+      "cached_input_per_1m": 0.05
+    },
+    "coreweave/google/gemma-4-31B-it": {
+      "provider": "coreweave",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.34,
+      "cached_input_per_1m": 0.1
+    },
+    "coreweave/ibm-granite/granite-4.2-8b": {
+      "provider": "coreweave",
+      "input_per_1m": 0.06,
+      "output_per_1m": 0.15,
+      "cached_input_per_1m": 0.015
+    },
+    "coreweave/meta-llama/Llama-3.1-8B-Instruct": {
+      "provider": "coreweave",
+      "input_per_1m": 0.22,
+      "output_per_1m": 0.22,
+      "cached_input_per_1m": 0.22
+    },
+    "coreweave/meta-llama/Llama-3.3-70B-Instruct": {
+      "provider": "coreweave",
+      "input_per_1m": 0.71,
+      "output_per_1m": 0.71,
+      "cached_input_per_1m": 0.71
+    },
+    "coreweave/moonshotai/Kimi-K2.6": {
+      "provider": "coreweave",
+      "input_per_1m": 0.65,
+      "output_per_1m": 3.41,
+      "cached_input_per_1m": 0.15
+    },
+    "coreweave/moonshotai/Kimi-K2.7-Code": {
+      "provider": "coreweave",
+      "input_per_1m": 0.6,
+      "output_per_1m": 3.0,
+      "cached_input_per_1m": 0.12
+    },
+    "coreweave/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B": {
+      "provider": "coreweave",
+      "input_per_1m": 0.5,
+      "output_per_1m": 2.15,
+      "cached_input_per_1m": 0.1
+    },
+    "coreweave/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B": {
+      "provider": "coreweave",
+      "input_per_1m": 0.05,
+      "output_per_1m": 0.16,
+      "cached_input_per_1m": 0.01
+    },
+    "coreweave/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B": {
+      "provider": "coreweave",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.47,
+      "cached_input_per_1m": 0.02
+    },
+    "coreweave/openai/gpt-oss-120b": {
+      "provider": "coreweave",
+      "input_per_1m": 0.03,
+      "output_per_1m": 0.17,
+      "cached_input_per_1m": 0.03
+    },
+    "coreweave/openai/gpt-oss-20b": {
+      "provider": "coreweave",
+      "input_per_1m": 0.03,
+      "output_per_1m": 0.13,
+      "cached_input_per_1m": 0.03
+    },
+    "coreweave/reflection/Beam-1.0-501B-A23B": {
+      "provider": "coreweave",
+      "input_per_1m": 0.26,
+      "output_per_1m": 1.0,
+      "cached_input_per_1m": 0.04
+    },
+    "coreweave/zai-org/GLM-5.2": {
+      "provider": "coreweave",
+      "input_per_1m": 0.62,
+      "output_per_1m": 2.42,
+      "cached_input_per_1m": 0.14
+    },
+    "coreweave/zai-org/GLM-5.3": {
+      "provider": "coreweave",
+      "input_per_1m": 0.75,
+      "output_per_1m": 3.0,
+      "cached_input_per_1m": 0.19
+    },
+    "coreweave/zai-org/GLM-5.3-Flash": {
+      "provider": "coreweave",
+      "input_per_1m": 0.12,
+      "output_per_1m": 0.38,
+      "cached_input_per_1m": 0.02
+    },
+    "ollama/deepseek-v4-pro": {
+      "provider": "ollama",
+      "input_per_1m": 1.32,
+      "output_per_1m": 3.96,
+      "cached_input_per_1m": 0.044
+    },
+    "ollama/deepseek-v4-pro:cloud": {
+      "provider": "ollama",
+      "input_per_1m": 1.32,
+      "output_per_1m": 3.96,
+      "cached_input_per_1m": 0.044
+    },
+    "ollama/deepseek-v4.1-flash": {
+      "provider": "ollama",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.006
+    },
+    "ollama/deepseek-v4.1-flash:cloud": {
+      "provider": "ollama",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.006
+    },
+    "ollama/glm-5.3-flash": {
+      "provider": "ollama",
       "input_per_1m": 0.15,
       "output_per_1m": 0.5,
       "cached_input_per_1m": 0.03
+    },
+    "ollama/glm-5.3-flash:cloud": {
+      "provider": "ollama",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.03
+    },
+    "ollama/glm-5.4": {
+      "provider": "ollama",
+      "input_per_1m": 1.4,
+      "output_per_1m": 4.4,
+      "cached_input_per_1m": 0.26
+    },
+    "ollama/glm-5.4:cloud": {
+      "provider": "ollama",
+      "input_per_1m": 1.4,
+      "output_per_1m": 4.4,
+      "cached_input_per_1m": 0.26
+    },
+    "ollama/kimi-k3.1-pro": {
+      "provider": "ollama",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.2
+    },
+    "ollama/kimi-k3.1-pro:cloud": {
+      "provider": "ollama",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.2
+    },
+    "ollama_chat/deepseek-v4-pro": {
+      "provider": "ollama_chat",
+      "input_per_1m": 1.32,
+      "output_per_1m": 3.96,
+      "cached_input_per_1m": 0.044
+    },
+    "ollama_chat/deepseek-v4-pro:cloud": {
+      "provider": "ollama_chat",
+      "input_per_1m": 1.32,
+      "output_per_1m": 3.96,
+      "cached_input_per_1m": 0.044
+    },
+    "ollama_chat/deepseek-v4.1-flash": {
+      "provider": "ollama_chat",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.006
+    },
+    "ollama_chat/deepseek-v4.1-flash:cloud": {
+      "provider": "ollama_chat",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.006
+    },
+    "ollama_chat/glm-5.3-flash": {
+      "provider": "ollama_chat",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.03
+    },
+    "ollama_chat/glm-5.3-flash:cloud": {
+      "provider": "ollama_chat",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.03
+    },
+    "ollama_chat/glm-5.4": {
+      "provider": "ollama_chat",
+      "input_per_1m": 1.4,
+      "output_per_1m": 4.4,
+      "cached_input_per_1m": 0.26
+    },
+    "ollama_chat/glm-5.4:cloud": {
+      "provider": "ollama_chat",
+      "input_per_1m": 1.4,
+      "output_per_1m": 4.4,
+      "cached_input_per_1m": 0.26
+    },
+    "ollama_chat/kimi-k3.1-pro": {
+      "provider": "ollama_chat",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.2
+    },
+    "ollama_chat/kimi-k3.1-pro:cloud": {
+      "provider": "ollama_chat",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.2
+    },
+    "vertex_ai/claude-opus-5-6": {
+      "provider": "google",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "vertex_ai/claude-opus-5-6@default": {
+      "provider": "google",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "perplexity/perplexity/hydra-1-flash": {
+      "provider": "perplexity",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.03
+    },
+    "eevo/eevo-1": {
+      "provider": "eevo",
+      "input_per_1m": 0.042,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.042
+    },
+    "eevo/eevo-1.1": {
+      "provider": "eevo",
+      "input_per_1m": 0.042,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.042
+    },
+    "eevo/eevo-1.2": {
+      "provider": "eevo",
+      "input_per_1m": 0.042,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.042
+    },
+    "eevo/eevo-1.3": {
+      "provider": "eevo",
+      "input_per_1m": 0.042,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.042
+    },
+    "eevo/eevo-1.4": {
+      "provider": "eevo",
+      "input_per_1m": 0.042,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.042
+    },
+    "perplexity/anthropic/claude-opus-5-6": {
+      "provider": "perplexity",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "perplexity/openai/gpt-6.3-astra": {
+      "provider": "perplexity",
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cached_input_per_1m": 0.4,
+      "cache_creation_per_1m": 10.0
+    },
+    "perplexity/google/gemini-helium": {
+      "provider": "perplexity",
+      "input_per_1m": 1.5,
+      "output_per_1m": 7.5,
+      "cached_input_per_1m": 0.075
+    },
+    "vertex_ai/claude-sonnet-5-6": {
+      "provider": "google",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "vertex_ai/claude-sonnet-5-6@default": {
+      "provider": "google",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "oathbreaker/oathbreaker-glm-5.3": {
+      "provider": "oathbreaker",
+      "input_per_1m": 3.0,
+      "output_per_1m": 4.0,
+      "cached_input_per_1m": 0.3
+    },
+    "oathbreaker/oathbreaker-glm-5.4": {
+      "provider": "oathbreaker",
+      "input_per_1m": 3.0,
+      "output_per_1m": 4.0,
+      "cached_input_per_1m": 0.3
+    },
+    "oathbreaker/oathbreaker-glm-5.3-flash": {
+      "provider": "oathbreaker",
+      "input_per_1m": 0.4,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.05
+    },
+    "oathbreaker/oathbreaker-deepseek-v4.1-flash": {
+      "provider": "oathbreaker",
+      "input_per_1m": 0.4,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.05
+    },
+    "oathbreaker/oathbreaker-deepseek-v4.1-flash-1214": {
+      "provider": "oathbreaker",
+      "input_per_1m": 0.4,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.05
+    },
+    "oathbreaker/oathbreaker-deepseek-v4.1-flash-fast": {
+      "provider": "oathbreaker",
+      "input_per_1m": 0.5,
+      "output_per_1m": 1.5,
+      "cached_input_per_1m": 0.05
+    },
+    "oathbreaker/oathbreaker-kimi-k3.1-pro": {
+      "provider": "oathbreaker",
+      "input_per_1m": 4.5,
+      "output_per_1m": 7.0,
+      "cached_input_per_1m": 0.45
+    },
+    "oathbreaker/oathbreaker-qwen4-35b-a3b": {
+      "provider": "oathbreaker",
+      "input_per_1m": 0.16,
+      "output_per_1m": 0.48,
+      "cached_input_per_1m": 0.02
+    },
+    "empiriolabs/ernie-5-5-flash-preview": {
+      "provider": "empiriolabs",
+      "input_per_1m": 0.21,
+      "output_per_1m": 0.8475,
+      "cached_input_per_1m": 0.021
+    },
+    "empiriolabs/ernie-light-dt-1-0": {
+      "provider": "empiriolabs",
+      "input_per_1m": 0.8475,
+      "output_per_1m": 2.955,
+      "cached_input_per_1m": 0.08475
+    },
+    "empiriolabs/fugu-max-v2-0": {
+      "provider": "empiriolabs",
+      "input_per_1m": 1.0,
+      "output_per_1m": 4.5,
+      "cached_input_per_1m": 0.1
+    },
+    "empiriolabs/muse-glimmer-1-5-30b": {
+      "provider": "empiriolabs",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "cached_input_per_1m": 0.012
+    },
+    "empiriolabs/unlimited-ocr-2": {
+      "provider": "empiriolabs",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "cached_input_per_1m": 0.15
+    },
+    "empiriolabs/unlimited-svg": {
+      "provider": "empiriolabs",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.3
+    },
+    "in.anthropic.claude-haiku-4-5-20251001-v1:0": {
+      "provider": "bedrock",
+      "input_per_1m": 1.1,
+      "output_per_1m": 5.5,
+      "cached_input_per_1m": 0.11,
+      "cache_creation_per_1m": 1.375
+    },
+    "perplexity/guardian-1-decider": {
+      "provider": "perplexity",
+      "input_per_1m": 0.02,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.02
+    },
+    "huawei_maas/deepseek-v4.1-flash-1214": {
+      "provider": "huawei_maas",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.006
+    },
+    "lyceum/z-ai/glm-5.4": {
+      "provider": "lyceum",
+      "input_per_1m": 1.4,
+      "output_per_1m": 4.4,
+      "cached_input_per_1m": 0.3
+    },
+    "anthropic_google_cloud/claude-opus-5-6": {
+      "provider": "anthropic_google_cloud",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "anthropic_google_cloud/claude-sonnet-5-6": {
+      "provider": "anthropic_google_cloud",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "fireworks_ai/accounts/fireworks/models/ultramarine-1-flash": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.03
+    },
+    "gpt-6.3-astra-law": {
+      "provider": "openai",
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cached_input_per_1m": 0.4,
+      "cache_creation_per_1m": 10.0
+    },
+    "claude-opus-5-6": {
+      "provider": "anthropic",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "claude-sonnet-5-6": {
+      "provider": "anthropic",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "anthropic.claude-opus-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "global.anthropic.claude-opus-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "us.anthropic.claude-opus-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 4.4,
+      "output_per_1m": 22.0,
+      "cached_input_per_1m": 0.22,
+      "cache_creation_per_1m": 5.5
+    },
+    "anthropic.claude-sonnet-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "global.anthropic.claude-sonnet-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "us.anthropic.claude-sonnet-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 2.2,
+      "output_per_1m": 11.0,
+      "cached_input_per_1m": 0.11,
+      "cache_creation_per_1m": 2.75
+    },
+    "us-gov.anthropic.claude-opus-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 4.8,
+      "output_per_1m": 24.0,
+      "cached_input_per_1m": 0.24,
+      "cache_creation_per_1m": 6.0
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-opus-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 4.8,
+      "output_per_1m": 24.0,
+      "cached_input_per_1m": 0.24,
+      "cache_creation_per_1m": 6.0
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-opus-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 4.8,
+      "output_per_1m": 24.0,
+      "cached_input_per_1m": 0.24,
+      "cache_creation_per_1m": 6.0
+    },
+    "us-gov.anthropic.claude-sonnet-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 2.4,
+      "output_per_1m": 12.0,
+      "cached_input_per_1m": 0.12,
+      "cache_creation_per_1m": 3.0
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 2.4,
+      "output_per_1m": 12.0,
+      "cached_input_per_1m": 0.12,
+      "cache_creation_per_1m": 3.0
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-sonnet-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 2.4,
+      "output_per_1m": 12.0,
+      "cached_input_per_1m": 0.12,
+      "cache_creation_per_1m": 3.0
+    },
+    "in.anthropic.claude-sonnet-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 2.2,
+      "output_per_1m": 11.0,
+      "cached_input_per_1m": 0.11,
+      "cache_creation_per_1m": 2.75
+    },
+    "gpt-6.2-cyber": {
+      "provider": "openai",
+      "input_per_1m": 40.0,
+      "output_per_1m": 200.0,
+      "cached_input_per_1m": 2.0,
+      "cache_creation_per_1m": 50.0
+    },
+    "bedrock/claude_platform/claude-opus-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "bedrock/claude_platform/claude-sonnet-5-6": {
+      "provider": "bedrock",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "azure_ai/claude-opus-5-6": {
+      "provider": "azure",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "azure_ai/claude-sonnet-5-6": {
+      "provider": "azure",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "github_copilot/claude-opus-5.6": {
+      "provider": "github_copilot",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "github_copilot/claude-sonnet-5.6": {
+      "provider": "github_copilot",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "bedrock_mantle/openai.gpt-6.2-cyber": {
+      "provider": "bedrock",
+      "input_per_1m": 44.0,
+      "output_per_1m": 220.0,
+      "cached_input_per_1m": 2.2,
+      "cache_creation_per_1m": 55.0
+    },
+    "us.openai.gpt-6.2-cyber": {
+      "provider": "bedrock",
+      "input_per_1m": 44.0,
+      "output_per_1m": 220.0,
+      "cached_input_per_1m": 2.2,
+      "cache_creation_per_1m": 55.0
+    },
+    "global.openai.gpt-6.2-cyber": {
+      "provider": "bedrock",
+      "input_per_1m": 40.0,
+      "output_per_1m": 200.0,
+      "cached_input_per_1m": 2.0,
+      "cache_creation_per_1m": 50.0
+    },
+    "fireworks_ai/accounts/fireworks/routers/minimax-m3p1-flash-spot": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.075,
+      "output_per_1m": 0.3,
+      "cached_input_per_1m": 0.0075
+    },
+    "databricks/system.ai.claude-opus-5-6": {
+      "provider": "databricks",
+      "input_per_1m": 4.00001,
+      "output_per_1m": 19.99998,
+      "cached_input_per_1m": 0.19999,
+      "cache_creation_per_1m": 5.00003
+    },
+    "databricks/system.ai.claude-sonnet-5-6": {
+      "provider": "databricks",
+      "input_per_1m": 1.99997,
+      "output_per_1m": 9.99999,
+      "cached_input_per_1m": 0.10003,
+      "cache_creation_per_1m": 2.49998
+    },
+    "databricks/system.ai.gemini-helium": {
+      "provider": "databricks",
+      "input_per_1m": 1.50002,
+      "output_per_1m": 7.50002,
+      "cached_input_per_1m": 0.07498,
+      "cache_creation_per_1m": 1.50002
+    },
+    "vertex_ai/gemini-helium-cyber-permissive": {
+      "provider": "google",
+      "input_per_1m": 1.5,
+      "output_per_1m": 7.5,
+      "cached_input_per_1m": 0.075
+    },
+    "opencode_go/deepseek-v4.1-flash-fast": {
+      "provider": "opencode_go",
+      "input_per_1m": 0.6,
+      "output_per_1m": 2.4,
+      "cached_input_per_1m": 0.012
+    },
+    "opencode_go/gemini-decision-1": {
+      "provider": "opencode_go",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.1
+    },
+    "opencode_go/gemini-decision-2": {
+      "provider": "opencode_go",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.1
+    },
+    "opencode_go/glm-5.3-fast": {
+      "provider": "opencode_go",
+      "input_per_1m": 2.8,
+      "output_per_1m": 8.8,
+      "cached_input_per_1m": 0.52
+    },
+    "opencode_go/gpt-6-luna-decision": {
+      "provider": "opencode_go",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.01,
+      "cache_creation_per_1m": 0.125
+    },
+    "opencode_go/jev-1.14": {
+      "provider": "opencode_go",
+      "input_per_1m": 0.042,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.042
+    },
+    "opencode_go/jev-1.16": {
+      "provider": "opencode_go",
+      "input_per_1m": 0.021,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.021
+    },
+    "opencode_go/kimi-k3.1-pro-fast": {
+      "provider": "opencode_go",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.4,
+      "cache_creation_per_1m": 4.0
+    },
+    "opencode_go/muse-ember-1.1": {
+      "provider": "opencode_go",
+      "input_per_1m": 0.07,
+      "output_per_1m": 0.35,
+      "cached_input_per_1m": 0.002
+    },
+    "opencode/amazon-ergo-1.0": {
+      "provider": "opencode",
+      "input_per_1m": 1.1,
+      "output_per_1m": 3.3,
+      "cached_input_per_1m": 0.033,
+      "cache_creation_per_1m": 1.375
+    },
+    "opencode/claude-fable-5": {
+      "provider": "opencode",
+      "input_per_1m": 10.0,
+      "output_per_1m": 50.0,
+      "cached_input_per_1m": 1.0,
+      "cache_creation_per_1m": 12.5
+    },
+    "opencode/claude-fable-5-1": {
+      "provider": "opencode",
+      "input_per_1m": 10.0,
+      "output_per_1m": 50.0,
+      "cached_input_per_1m": 0.25,
+      "cache_creation_per_1m": 12.5
+    },
+    "opencode/claude-fable-5-2": {
+      "provider": "opencode",
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 10.0
+    },
+    "opencode/claude-haiku-4-5": {
+      "provider": "opencode",
+      "input_per_1m": 1.0,
+      "output_per_1m": 5.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 1.25
+    },
+    "opencode/claude-haiku-5-5": {
+      "provider": "opencode",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.01,
+      "cache_creation_per_1m": 0.125
+    },
+    "opencode/claude-opus-4-5": {
+      "provider": "opencode",
+      "input_per_1m": 5.0,
+      "output_per_1m": 25.0,
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
+    },
+    "opencode/claude-opus-4-6": {
+      "provider": "opencode",
+      "input_per_1m": 5.0,
+      "output_per_1m": 25.0,
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
+    },
+    "opencode/claude-opus-4-7": {
+      "provider": "opencode",
+      "input_per_1m": 5.0,
+      "output_per_1m": 25.0,
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
+    },
+    "opencode/claude-opus-4-8": {
+      "provider": "opencode",
+      "input_per_1m": 5.0,
+      "output_per_1m": 25.0,
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
+    },
+    "opencode/claude-opus-5": {
+      "provider": "opencode",
+      "input_per_1m": 5.0,
+      "output_per_1m": 25.0,
+      "cached_input_per_1m": 0.5,
+      "cache_creation_per_1m": 6.25
+    },
+    "opencode/claude-opus-5-5": {
+      "provider": "opencode",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "opencode/claude-opus-5-6": {
+      "provider": "opencode",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 5.0
+    },
+    "opencode/claude-sonnet-4-6": {
+      "provider": "opencode",
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "cached_input_per_1m": 0.3,
+      "cache_creation_per_1m": 3.75
+    },
+    "opencode/claude-sonnet-5": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 2.5
+    },
+    "opencode/claude-sonnet-5-5": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "opencode/claude-sonnet-5-6": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "opencode/deepseek-v4-pro": {
+      "provider": "opencode",
+      "input_per_1m": 1.74,
+      "output_per_1m": 3.48,
+      "cached_input_per_1m": 0.145
+    },
+    "opencode/deepseek-v4.1-flash": {
+      "provider": "opencode",
+      "input_per_1m": 0.12,
+      "output_per_1m": 0.48,
+      "cached_input_per_1m": 0.0024
+    },
+    "opencode/deepseek-v4.1-flash-fast": {
+      "provider": "opencode",
+      "input_per_1m": 0.6,
+      "output_per_1m": 2.4,
+      "cached_input_per_1m": 0.012
+    },
+    "opencode/deepseek-v4.1-flash-ultra-fast": {
+      "provider": "opencode",
+      "input_per_1m": 1.2,
+      "output_per_1m": 4.8,
+      "cached_input_per_1m": 0.024
+    },
+    "opencode/gemini-3.5-flash": {
+      "provider": "opencode",
+      "input_per_1m": 1.5,
+      "output_per_1m": 9.0,
+      "cached_input_per_1m": 0.15
+    },
+    "opencode/gemini-3.5-flash-lite": {
+      "provider": "opencode",
+      "input_per_1m": 0.3,
+      "output_per_1m": 2.5,
+      "cached_input_per_1m": 0.03
+    },
+    "opencode/gemini-3.6-flash": {
+      "provider": "opencode",
+      "input_per_1m": 0.75,
+      "output_per_1m": 3.75,
+      "cached_input_per_1m": 0.075
+    },
+    "opencode/gemini-3.7-flash": {
+      "provider": "opencode",
+      "input_per_1m": 0.75,
+      "output_per_1m": 3.75,
+      "cached_input_per_1m": 0.075
+    },
+    "opencode/gemini-3.8-flash": {
+      "provider": "opencode",
+      "input_per_1m": 0.75,
+      "output_per_1m": 3.75,
+      "cached_input_per_1m": 0.075
+    },
+    "opencode/gemini-4-argon": {
+      "provider": "opencode",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2
+    },
+    "opencode/gemini-4-carbon": {
+      "provider": "opencode",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2
+    },
+    "opencode/gemini-4-hydrogen": {
+      "provider": "opencode",
+      "input_per_1m": 1.5,
+      "output_per_1m": 7.5,
+      "cached_input_per_1m": 0.075
+    },
+    "opencode/gemini-4-neon": {
+      "provider": "opencode",
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "cached_input_per_1m": 0.15
+    },
+    "opencode/gemini-helium": {
+      "provider": "opencode",
+      "input_per_1m": 1.5,
+      "output_per_1m": 7.5,
+      "cached_input_per_1m": 0.075
+    },
+    "opencode/glm-5.3": {
+      "provider": "opencode",
+      "input_per_1m": 0.56,
+      "output_per_1m": 1.76,
+      "cached_input_per_1m": 0.104
+    },
+    "opencode/glm-5.3-fast": {
+      "provider": "opencode",
+      "input_per_1m": 2.8,
+      "output_per_1m": 8.8,
+      "cached_input_per_1m": 0.52
+    },
+    "opencode/glm-5.3-flash": {
+      "provider": "opencode",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.03
+    },
+    "opencode/gpt-5": {
+      "provider": "opencode",
+      "input_per_1m": 1.07,
+      "output_per_1m": 8.5,
+      "cached_input_per_1m": 0.107
+    },
+    "opencode/gpt-5-codex": {
+      "provider": "opencode",
+      "input_per_1m": 1.07,
+      "output_per_1m": 8.5,
+      "cached_input_per_1m": 0.107
+    },
+    "opencode/gpt-5.1": {
+      "provider": "opencode",
+      "input_per_1m": 1.07,
+      "output_per_1m": 8.5,
+      "cached_input_per_1m": 0.107
+    },
+    "opencode/gpt-5.1-codex": {
+      "provider": "opencode",
+      "input_per_1m": 1.07,
+      "output_per_1m": 8.5,
+      "cached_input_per_1m": 0.107
+    },
+    "opencode/gpt-5.1-codex-max": {
+      "provider": "opencode",
+      "input_per_1m": 1.25,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.125
+    },
+    "opencode/gpt-5.1-codex-mini": {
+      "provider": "opencode",
+      "input_per_1m": 0.25,
+      "output_per_1m": 2.0,
+      "cached_input_per_1m": 0.025
+    },
+    "opencode/gpt-5.2": {
+      "provider": "opencode",
+      "input_per_1m": 1.75,
+      "output_per_1m": 14.0,
+      "cached_input_per_1m": 0.175
+    },
+    "opencode/gpt-5.2-codex": {
+      "provider": "opencode",
+      "input_per_1m": 1.75,
+      "output_per_1m": 14.0,
+      "cached_input_per_1m": 0.175
+    },
+    "opencode/gpt-5.3-codex": {
+      "provider": "opencode",
+      "input_per_1m": 1.75,
+      "output_per_1m": 14.0,
+      "cached_input_per_1m": 0.175
+    },
+    "opencode/gpt-5.3-codex-spark": {
+      "provider": "opencode",
+      "input_per_1m": 1.75,
+      "output_per_1m": 14.0,
+      "cached_input_per_1m": 0.175
+    },
+    "opencode/gpt-5.4": {
+      "provider": "opencode",
+      "input_per_1m": 2.5,
+      "output_per_1m": 15.0,
+      "cached_input_per_1m": 0.25
+    },
+    "opencode/gpt-5.4-mini": {
+      "provider": "opencode",
+      "input_per_1m": 0.75,
+      "output_per_1m": 4.5,
+      "cached_input_per_1m": 0.075
+    },
+    "opencode/gpt-5.4-nano": {
+      "provider": "opencode",
+      "input_per_1m": 0.2,
+      "output_per_1m": 1.25,
+      "cached_input_per_1m": 0.02
+    },
+    "opencode/gpt-5.4-pro": {
+      "provider": "opencode",
+      "input_per_1m": 30.0,
+      "output_per_1m": 180.0,
+      "cached_input_per_1m": 30.0
+    },
+    "opencode/gpt-5.5": {
+      "provider": "opencode",
+      "input_per_1m": 5.0,
+      "output_per_1m": 30.0,
+      "cached_input_per_1m": 0.5
+    },
+    "opencode/gpt-5.5-pro": {
+      "provider": "opencode",
+      "input_per_1m": 30.0,
+      "output_per_1m": 180.0,
+      "cached_input_per_1m": 30.0
+    },
+    "opencode/gpt-5.6-luna": {
+      "provider": "opencode",
+      "input_per_1m": 0.2,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.02,
+      "cache_creation_per_1m": 0.25
+    },
+    "opencode/gpt-5.6-sol": {
+      "provider": "opencode",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.4,
+      "cache_creation_per_1m": 5.0
+    },
+    "opencode/gpt-5.6-terra": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 12.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 2.5
+    },
+    "opencode/gpt-6-astra": {
+      "provider": "opencode",
+      "input_per_1m": 10.0,
+      "output_per_1m": 50.0,
+      "cached_input_per_1m": 1.0,
+      "cache_creation_per_1m": 12.5
+    },
+    "opencode/gpt-6-luna": {
+      "provider": "opencode",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.01,
+      "cache_creation_per_1m": 0.125
+    },
+    "opencode/gpt-6-sol": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 2.5
+    },
+    "opencode/gpt-6.1-sol": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "opencode/gpt-6.2-astra": {
+      "provider": "opencode",
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cached_input_per_1m": 0.4,
+      "cache_creation_per_1m": 10.0
+    },
+    "opencode/gpt-6.2-sol": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.1,
+      "cache_creation_per_1m": 2.5
+    },
+    "opencode/gpt-6.3-astra": {
+      "provider": "opencode",
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cached_input_per_1m": 0.4,
+      "cache_creation_per_1m": 10.0
+    },
+    "opencode/grok-4.5": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 6.0,
+      "cached_input_per_1m": 0.3
+    },
+    "opencode/grok-4.6": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 6.0,
+      "cached_input_per_1m": 0.5
+    },
+    "opencode/grok-4.7": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 6.0,
+      "cached_input_per_1m": 0.5
+    },
+    "opencode/grok-build-0.1": {
+      "provider": "opencode",
+      "input_per_1m": 1.0,
+      "output_per_1m": 2.0,
+      "cached_input_per_1m": 0.2
+    },
+    "opencode/hy4": {
+      "provider": "opencode",
+      "input_per_1m": 0.834,
+      "output_per_1m": 2.501,
+      "cached_input_per_1m": 0.042
+    },
+    "opencode/kimi-k3": {
+      "provider": "opencode",
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "cached_input_per_1m": 0.3,
+      "cache_creation_per_1m": 3.0
+    },
+    "opencode/kimi-k3.1-pro": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cached_input_per_1m": 0.2,
+      "cache_creation_per_1m": 2.0
+    },
+    "opencode/kimi-k3.1-pro-fast": {
+      "provider": "opencode",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.4,
+      "cache_creation_per_1m": 4.0
+    },
+    "opencode/minimax-m2.5": {
+      "provider": "opencode",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.06
+    },
+    "opencode/minimax-m2.7": {
+      "provider": "opencode",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.06
+    },
+    "opencode/minimax-m3": {
+      "provider": "opencode",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.06
+    },
+    "opencode/minimax-m3.1-flash": {
+      "provider": "opencode",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "cached_input_per_1m": 0.015,
+      "cache_creation_per_1m": 0.15
+    },
+    "opencode/mistral-large-4": {
+      "provider": "opencode",
+      "input_per_1m": 0.68,
+      "output_per_1m": 2.09,
+      "cached_input_per_1m": 0.07
+    },
+    "opencode/muse-ember-1.0": {
+      "provider": "opencode",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.004
+    },
+    "opencode/muse-ember-1.1": {
+      "provider": "opencode",
+      "input_per_1m": 0.07,
+      "output_per_1m": 0.35,
+      "cached_input_per_1m": 0.002
+    },
+    "opencode/muse-spark-1.2": {
+      "provider": "opencode",
+      "input_per_1m": 1.25,
+      "output_per_1m": 4.25,
+      "cached_input_per_1m": 0.15
+    },
+    "opencode/muse-spark-1.3": {
+      "provider": "opencode",
+      "input_per_1m": 1.25,
+      "output_per_1m": 4.25,
+      "cached_input_per_1m": 0.15
+    },
+    "opencode/muse-wonder-1.0": {
+      "provider": "opencode",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cached_input_per_1m": 0.2
+    },
+    "opencode/nemotron-3.5-super-vl": {
+      "provider": "opencode",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.5,
+      "cached_input_per_1m": 0.02
+    },
+    "opencode/qwen3.5-plus": {
+      "provider": "opencode",
+      "input_per_1m": 0.2,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.02,
+      "cache_creation_per_1m": 0.25
+    },
+    "opencode/qwen3.6-plus": {
+      "provider": "opencode",
+      "input_per_1m": 0.5,
+      "output_per_1m": 3.0,
+      "cached_input_per_1m": 0.05,
+      "cache_creation_per_1m": 0.625
+    },
+    "opencode/qwen3.8-flash": {
+      "provider": "opencode",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.47,
+      "cached_input_per_1m": 0.016,
+      "cache_creation_per_1m": 0.2
+    },
+    "opencode/qwen3.8-max": {
+      "provider": "opencode",
+      "input_per_1m": 2.0,
+      "output_per_1m": 6.0,
+      "cached_input_per_1m": 0.25,
+      "cache_creation_per_1m": 2.5
+    },
+    "opencode/qwen3.8-omni-flash": {
+      "provider": "opencode",
+      "input_per_1m": 0.113,
+      "output_per_1m": 0.382,
+      "cached_input_per_1m": 0.014,
+      "cache_creation_per_1m": 0.113
+    },
+    "opencode_go/kimi-k3.2-flash": {
+      "provider": "opencode_go",
+      "input_per_1m": 0.3,
+      "output_per_1m": 1.2,
+      "cached_input_per_1m": 0.006,
+      "cache_creation_per_1m": 0.3
+    },
+    "fireworks_ai/accounts/fireworks/models/glm-5p4": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 1.4,
+      "output_per_1m": 4.4,
+      "cached_input_per_1m": 0.26
+    },
+    "fireworks_ai/accounts/fireworks/models/hy4p1-flash": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.07,
+      "output_per_1m": 0.281,
+      "cached_input_per_1m": 0.003
+    },
+    "opencode/gemini-decision-1": {
+      "provider": "opencode",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.1
+    },
+    "opencode/gemini-decision-2": {
+      "provider": "opencode",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.1
+    },
+    "opencode/gpt-6-luna-decision": {
+      "provider": "opencode",
+      "input_per_1m": 0.1,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.01,
+      "cache_creation_per_1m": 0.125
+    },
+    "opencode/jev-1.13": {
+      "provider": "opencode",
+      "input_per_1m": 0.042,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.042
+    },
+    "opencode/jev-1.14": {
+      "provider": "opencode",
+      "input_per_1m": 0.042,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.042
+    },
+    "opencode/jev-1.16": {
+      "provider": "opencode",
+      "input_per_1m": 0.021,
+      "output_per_1m": 0.0,
+      "cached_input_per_1m": 0.021
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p4-spot": {
+      "provider": "fireworks_ai",
+      "input_per_1m": 0.7,
+      "output_per_1m": 2.2,
+      "cached_input_per_1m": 0.13
     }
   },
   "tools": {
